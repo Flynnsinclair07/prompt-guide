@@ -64,7 +64,10 @@ const DEFAULTS = () => ({
   habits: [],
   log: {},        // habitId -> { 'YYYY-MM-DD': 1 }
   mended: {},     // habitId -> { 'YYYY-MM-DD': 1 }
-  journal: {},    // 'YYYY-MM-DD' -> { note, goals:[{id,text,done}] }
+  journal: {},    // 'YYYY-MM-DD' -> { note, goals:[{id,text,done, at?,dur?,habit?}] }
+  amt: {},        // habitId -> { 'YYYY-MM-DD': number } for habits that count an amount
+  routines: [],   // [{ id, name, steps:[{id,text,mins}] }]
+  groups: {},     // habitId -> { code, gid, auth, key, mid, mkey, name, hidden:[] }
   created: today()
 });
 let S = DEFAULTS();
@@ -73,6 +76,7 @@ let loadFailed = false;      // a save existed but could not be read
 let persisted = null;        // has the browser promised not to evict us
 
 const hasData = s => !!s && ((s.habits && s.habits.length > 0) ||
+  (s.routines && s.routines.length > 0) ||
   Object.keys(s.journal || {}).some(k => {
     const j = s.journal[k] || {};
     return (j.note || '').trim() || (j.goals || []).length;
@@ -103,6 +107,9 @@ function migrate(d) {
   out.settings = Object.assign(base.settings, d.settings || {});
   out.habits = Array.isArray(d.habits) ? d.habits : [];
   out.log = d.log || {}; out.mended = d.mended || {}; out.journal = d.journal || {};
+  out.amt = d.amt && typeof d.amt === 'object' ? d.amt : {};
+  out.groups = d.groups && typeof d.groups === 'object' && !Array.isArray(d.groups) ? d.groups : {};
+  out.routines = Array.isArray(d.routines) ? d.routines.filter(r => r && Array.isArray(r.steps)) : [];
   out.habits.forEach(h => {
     if (!h.id) h.id = uid();
     if (!h.kind) h.kind = 'build';
@@ -132,6 +139,7 @@ function save(opts) {
   vault.mirror(json);
   if (hasData(S)) askToPersist();
   if (!(opts && opts.quiet)) cloud.changed();
+  groups.changed();
 }
 /* typing only: coalesce keystrokes, but never hold them longer than this */
 function saveSoon() { if (!saveTimer) saveTimer = setTimeout(save, 250); }
@@ -260,7 +268,7 @@ const vault = (() => {
    write there, and the key that locks the book. The book is locked before it
    is sent, so the online store holds nothing anyone else can read — and with
    the code, any phone can fetch the copy and open it again. */
-const APP_VERSION = 5;                               // keep in step with VERSION in sw.js
+const APP_VERSION = 6;                               // keep in step with VERSION in sw.js
 const VAULT_URL = 'https://daybook-vault.netlify.app/book/';
 const KEYRING = 'daybook.key';
 const CODE_LETTERS = '23456789ABCDEFGHJKMNPQRSTVWXYZ';   // nothing that reads two ways: no 0/O, 1/I/L, U
@@ -307,10 +315,10 @@ const cloud = (() => {
   api.pretty = code => String(code || '').replace(/(.{4})(?=.)/g, '$1-');
 
   /* slow on purpose: guessing codes has to cost real time per guess */
-  async function derive(code) {
+  async function derive(code, salt) {
     const base = await crypto.subtle.importKey('raw', enc.encode(code), 'PBKDF2', false, ['deriveBits']);
     const bits = new Uint8Array(await crypto.subtle.deriveBits(
-      { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('daybook.vault.v1'), iterations: 200000 }, base, 640));
+      { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(salt || 'daybook.vault.v1'), iterations: 200000 }, base, 640));
     return { code, id: hex(bits.subarray(0, 16)), auth: b64url(bits.subarray(16, 48)), key: b64(bits.subarray(48, 80)) };
   }
   async function lockKey() {
@@ -331,16 +339,27 @@ const cloud = (() => {
     return out;
   }
   async function unpack(bytes, key) {
+    const data = await unpackAny(bytes, key);
+    if (!data || typeof data !== 'object' || !Array.isArray(data.habits)) throw new Error('not a Daybook book');
+    return data;
+  }
+  async function unpackAny(bytes, key) {
     if (bytes.length < 30 || bytes[0] !== 1) throw new Error('unknown format');
     let body = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(2, 14) }, key, bytes.subarray(14)));
     if (bytes[1] & 1) {
       if (!window.DecompressionStream) throw new Error('this browser is too old to open the copy');
       body = await pipe(body, new DecompressionStream('gzip'));
     }
-    const data = JSON.parse(dec.decode(body));
-    if (!data || typeof data !== 'object' || !Array.isArray(data.habits)) throw new Error('not a Daybook book');
-    return data;
+    return JSON.parse(dec.decode(body));
   }
+  /* the same lock, for the small notes a group shares */
+  const importAes = keyText => crypto.subtle.importKey('raw', unb64(keyText), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  api.kit = {
+    newCode, derive, unb64, b64url, hex,
+    random: n => crypto.getRandomValues(new Uint8Array(n)),
+    seal: async (value, keyText) => pack(JSON.stringify(value), await importAes(keyText)),
+    open: async (bytes, keyText) => unpackAny(bytes, await importAes(keyText))
+  };
 
   /* --- talking to the store --- */
   function call(keys, method, opts) {
@@ -607,6 +626,310 @@ function adoptRecovered(data, from) {
   toast('Your habits were recovered');
 }
 
+/* ---------- 3d. groups: one habit kept side by side ---------- */
+/* A group is a code shared by invitation. Each member leaves one small locked
+   note in the online store (display name, this habit's recent marks) and reads
+   the others'. Membership travels inside the book, so a restore brings it back;
+   what the others last looked like is only cached on this device. */
+const GROUP_URL = VAULT_URL.replace(/book\/$/, 'group/');
+const GROUP_CACHE = 'daybook.groups';
+const GROUP_DAYS = 35;
+
+const groups = (() => {
+  const api = {}, kit = cloud.kit;
+  let live = {};                 // habitId -> { members, owner, at, state, sig }
+  let timer = null;
+  try { live = JSON.parse(localStorage.getItem(GROUP_CACHE) || '{}') || {}; } catch (e) { live = {}; }
+  const stash = () => { try { localStorage.setItem(GROUP_CACHE, JSON.stringify(live)); } catch (e) {} };
+  const of = hid => (S.groups && S.groups[hid]) || null;
+  const habitOf = hid => S.habits.find(h => h.id === hid && h.kind === 'build');
+  api.can = cloud.can;
+  api.of = of;
+  api.view = hid => live[hid] || null;
+  api.any = () => Object.keys(S.groups || {}).length > 0;
+
+  function call(g, method, mid, body, query) {
+    const headers = { 'x-daybook-key': g.auth };
+    if (mid) headers['x-daybook-member'] = g.mkey;
+    if (body) headers['content-type'] = 'application/octet-stream';
+    const ctl = window.AbortController ? new AbortController() : null;
+    const to = ctl ? setTimeout(() => ctl.abort(), 20000) : null;
+    return fetch(GROUP_URL + g.gid + (mid ? '/' + mid : '') + (query || ''), {
+      method, headers, body, cache: 'no-store', signal: ctl ? ctl.signal : undefined
+    }).finally(() => clearTimeout(to));
+  }
+  /* what the others get to see of me: a name, the habit's name, marked days */
+  function note(h, g) {
+    const t = today(), marks = [];
+    for (let i = 0; i < GROUP_DAYS; i++) {
+      const k = addDays(t, -i);
+      if (k >= h.createdAt && isDone(h, k)) marks.push(k);
+    }
+    return { v: 1, name: g.name, habit: h.name, marks, streak: currentStreak(h), unit: isWeekly(h) ? 'week' : 'day' };
+  }
+  api.mine = hid => { const g = of(hid), h = habitOf(hid); return g && h ? note(h, g) : null; };
+  const sigOf = n => JSON.stringify([n.name, n.habit, n.marks, n.streak]);
+
+  async function push(hid, g, fresh) {
+    const h = habitOf(hid);
+    if (!h) throw new Error('no habit');
+    const n = note(h, g);
+    const r = await call(g, 'PUT', g.mid, await kit.seal(n, g.key), fresh ? '?new=1' : '');
+    if (r.status === 404) throw new Error('none');
+    if (r.status === 409) throw new Error('full');
+    if (r.status === 403) {
+      const why = await r.json().catch(() => ({}));
+      throw new Error(why.error === 'removed' ? 'removed' : 'refused');
+    }
+    if (!r.ok) throw new Error('store said ' + r.status);
+    return sigOf(n);
+  }
+  async function pull(hid, g) {
+    const r = await call(g, 'GET');
+    if (r.status === 404) throw new Error('none');
+    if (r.status === 403) throw new Error('refused');
+    if (!r.ok) throw new Error('store said ' + r.status);
+    const data = await r.json(), members = [];
+    for (const m of (data.members || [])) {
+      try {
+        const n = await kit.open(kit.unb64(m.d), g.key);
+        members.push({
+          id: String(m.id), t: Number(m.t) || 0,
+          name: String(n.name || 'someone').slice(0, 24),
+          marks: Array.isArray(n.marks) ? n.marks.filter(x => typeof x === 'string').slice(0, GROUP_DAYS + 5) : [],
+          streak: Math.max(0, Number(n.streak) || 0), unit: n.unit === 'week' ? 'week' : 'day'
+        });
+      } catch (e) { /* a note we cannot open is not shown */ }
+    }
+    return { members, owner: String(data.owner || '') };
+  }
+  function fail(hid, e) {
+    const why = e && e.message;
+    const state = why === 'removed' ? 'removed' : why === 'none' ? 'closed'
+      : navigator.onLine === false ? 'wait' : 'error';
+    live[hid] = Object.assign({ members: [], owner: '', at: 0 }, live[hid], { state });
+    stash();
+    return state;
+  }
+  const running = {};
+  /* send my note, fetch everyone's. One at a time per group. */
+  api.sync = hid => {
+    const g = of(hid);
+    if (!g || !api.can) return Promise.resolve('off');
+    if (running[hid]) return running[hid];
+    if (navigator.onLine === false) return Promise.resolve(fail(hid, new Error('offline')));
+    running[hid] = (async () => {
+      try {
+        const sig = await push(hid, g);
+        const got = await pull(hid, g);
+        live[hid] = { members: got.members, owner: got.owner, at: Date.now(), state: 'ok', sig };
+        stash();
+        return 'ok';
+      } catch (e) {
+        if (e && e.message !== 'removed' && e.message !== 'none') console.warn('group', e && e.message);
+        return fail(hid, e);
+      }
+    })().finally(() => { delete running[hid]; });
+    return running[hid];
+  };
+  async function enter(hid, code, name, fresh) {
+    const h = habitOf(hid);
+    if (!h) throw new Error('no habit');
+    const keys = await kit.derive(code, 'daybook.group.v1');
+    const g = { code, gid: keys.id, auth: keys.auth, key: keys.key,
+      mid: kit.hex(kit.random(16)), mkey: kit.b64url(kit.random(32)), name: name.slice(0, 24), hidden: [] };
+    const sig = await push(hid, g, fresh);
+    S.groups = S.groups || {};
+    S.groups[hid] = g;
+    S.settings.name = g.name;
+    save();
+    const got = await pull(hid, g).catch(() => ({ members: [], owner: fresh ? g.mid : '' }));
+    live[hid] = { members: got.members, owner: got.owner, at: Date.now(), state: 'ok', sig };
+    stash();
+    return g;
+  }
+  api.start = (hid, name) => enter(hid, kit.newCode(), name, true);
+  api.join = (hid, code, name) => enter(hid, cloud.clean(code), name, false);
+  function drop(hid) {
+    if (S.groups) delete S.groups[hid];
+    delete live[hid]; stash();
+  }
+  /* leaving takes my note out of the store; an owner leaving closes the group */
+  api.leave = async hid => {
+    const g = of(hid);
+    if (!g) return true;
+    const state = (live[hid] || {}).state;
+    if (state !== 'removed' && state !== 'closed') {
+      const r = await call(g, 'DELETE', g.mid);
+      if (!r.ok && r.status !== 403 && r.status !== 404) throw new Error('store said ' + r.status);
+    }
+    drop(hid); save();
+    return true;
+  };
+  /* the habit itself is going: step out quietly, whatever the network says */
+  api.forget = hid => {
+    const g = of(hid);
+    if (!g) return;
+    call(g, 'DELETE', g.mid).catch(() => {});
+    drop(hid);
+  };
+  api.remove = async (hid, mid) => {
+    const g = of(hid);
+    if (!g) return;
+    const r = await call(g, 'DELETE', mid);
+    if (!r.ok) throw new Error(r.status === 403 ? 'refused' : 'store said ' + r.status);
+    await api.sync(hid);
+  };
+  api.hide = (hid, mid, on) => {
+    const g = of(hid);
+    if (!g) return;
+    g.hidden = (g.hidden || []).filter(x => x !== mid);
+    if (on) g.hidden.push(mid);
+    save();
+  };
+  api.rename = (hid, name) => { const g = of(hid); if (g) { g.name = name.slice(0, 24); S.settings.name = g.name; save(); } };
+  /* after any save: if what the others see of me changed, send it — once, shortly */
+  api.changed = () => {
+    if (!api.any() || !api.can) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      Object.keys(S.groups || {}).forEach(hid => {
+        const n = api.mine(hid), v = live[hid] || {};
+        if (!n || v.state === 'removed' || v.state === 'closed') return;
+        if (sigOf(n) !== v.sig) api.sync(hid).then(() => repaintGroup(hid));
+      });
+    }, 1500);
+  };
+  /* coming back to the app: look again if it has been a while */
+  api.refresh = () => {
+    if (!api.any() || !api.can) return;
+    Object.keys(S.groups || {}).forEach(hid => {
+      const v = live[hid] || {};
+      if (!habitOf(hid) || v.state === 'removed' || v.state === 'closed') return;
+      if (Date.now() - (v.at || 0) > 5 * 60000) api.sync(hid).then(() => repaintGroup(hid));
+    });
+  };
+  api.idle = () => Promise.all(Object.keys(running).map(k => running[k]));
+  api.wipe = () => { live = {}; try { localStorage.removeItem(GROUP_CACHE); } catch (e) {} };
+  return api;
+})();
+
+/* redraw an open habit page when its group has news */
+function repaintGroup(hid) {
+  if (sheetEl && sheetEl.dataset.detail === hid) openHabitDetail(hid, true);
+}
+
+function groupPanel(h) {
+  const g = groups.of(h.id);
+  if (!g) {
+    return `<section class="panel">
+      <div class="panel-head"><div class="eyebrow">together</div><div class="note">just you</div></div>
+      <div class="note" style="margin-bottom:12px">Keep this one with someone. Each of you marks your own days and sees the others' week.</div>
+      <div class="pair">
+        <button class="btn ghost" data-act="group-start" data-id="${h.id}">Start a group</button>
+        <button class="btn ghost" data-act="group-join" data-id="${h.id}">Join with a code</button>
+      </div>
+    </section>`;
+  }
+  const v = groups.view(h.id) || { members: [], owner: '', at: 0, state: 'new' };
+  const t = today(), week = weekOf(t, S.settings.weekStart);
+  const me = groups.mine(h.id);
+  const hidden = g.hidden || [];
+  const iOwn = v.owner === g.mid;
+  // my own row is drawn from this phone, so a mark shows the moment it is made
+  const others = v.members.filter(m => m.id !== g.mid && !hidden.includes(m.id))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const rows = [{ id: g.mid, name: g.name, marks: me.marks, streak: me.streak, unit: me.unit, you: true }].concat(others);
+  const hiddenCount = v.members.filter(m => hidden.includes(m.id)).length;
+  const status = v.state === 'removed' ? 'you were removed from this group'
+    : v.state === 'closed' ? 'this group was closed'
+    : v.state === 'wait' ? 'offline \u00b7 showing what was last seen'
+    : v.state === 'error' ? 'could not reach the group just now'
+    : v.at ? `${rows.length} ${rows.length === 1 ? 'person' : 'people'} \u00b7 seen ${ago(v.at)}` : 'looking\u2026';
+  const gone = v.state === 'removed' || v.state === 'closed';
+  return `<section class="panel" id="group-panel">
+    <div class="panel-head"><div class="eyebrow">together</div><div class="note" id="group-status">${esc(status)}</div></div>
+    ${gone ? '' : rows.map(m => `<div class="mrow">
+      <div class="mrow-t">${esc(m.name)}${m.you ? '<small>you</small>' : v.owner === m.id ? '<small>started it</small>' : ''}</div>
+      <div class="mdots">${week.map(k => `<i class="${m.marks.includes(k) ? 'on' : ''}${k > t ? ' later' : ''}"></i>`).join('')}</div>
+      <div class="mrow-v">${m.streak} ${m.unit}${m.streak === 1 ? '' : 's'}</div>
+      ${m.you ? '<span class="mrow-x"></span>' : `<button class="mrow-x" data-member="${m.id}" data-name="${esc(m.name)}" data-id="${h.id}" aria-label="${iOwn ? 'Remove' : 'Hide'} ${esc(m.name)}">${use('i-x')}</button>`}
+    </div>`).join('')}
+    ${gone ? '' : `<div class="pair" style="margin-top:13px">
+      <button class="btn ghost" data-act="group-invite" data-id="${h.id}">Invite</button>
+      <button class="btn ghost" data-act="group-refresh" data-id="${h.id}">Refresh</button>
+    </div>`}
+    <div class="note" style="margin-top:11px">
+      ${hiddenCount ? `<button class="linkish" data-act="group-unhide" data-id="${h.id}" style="padding-left:0">${hiddenCount} hidden \u00b7 show</button> \u00b7 ` : ''}
+      <button class="linkish" data-act="group-leave" data-id="${h.id}" style="padding-left:0">${gone ? 'clear this away' : iOwn ? 'close the group for everyone' : 'leave the group'}</button>
+    </div>
+  </section>`;
+}
+
+let groupFor = null;                 // { hid, mode: 'start' | 'join' }
+let groupBusy = false;
+function openGroupSheet(hid, mode) {
+  const h = S.habits.find(x => x.id === hid);
+  if (!h) return;
+  groupFor = { hid, mode };
+  const join = mode === 'join';
+  openSheet(`<div class="sheet-head">
+      <h2 class="display-sm">${join ? 'join a group' : 'keep it together'}</h2>
+      <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+    </div>
+    <div class="field">
+      <label class="eyebrow">your name, as the others see it</label>
+      <input class="input" id="g-name" value="${esc(S.settings.name || '')}" placeholder="Sam" maxlength="24" autocomplete="off">
+    </div>
+    ${join ? `<div class="field">
+      <label class="eyebrow">the group's code</label>
+      <input class="input code-input" id="g-code" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
+    </div>` : ''}
+    <button class="btn" data-act="group-go">${join ? 'Join' : 'Start the group'}</button>
+    <div class="note" style="margin-top:12px">Shared with the group: your name, the name of this habit (${esc(h.name)}), and the days you marked it over the last five weeks. Nothing else leaves this phone, and it is locked with the group's code before it does.</div>`);
+}
+async function groupGo(btn) {
+  if (!groupFor || groupBusy) return;
+  const { hid, mode } = groupFor;
+  const name = (($('#g-name') || {}).value || '').trim();
+  if (!name) { toast('Add a name the others will know you by'); const n = $('#g-name'); if (n) n.focus(); return; }
+  const code = mode === 'join' ? (($('#g-code') || {}).value || '') : '';
+  if (mode === 'join' && !cloud.valid(code)) { toast('That code is not complete \u2014 it is 12 letters and numbers'); return; }
+  if (navigator.onLine === false) { toast('You are offline \u2014 this needs a connection once'); return; }
+  groupBusy = true;
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = mode === 'join' ? 'Joining\u2026' : 'Starting\u2026'; }
+  try {
+    if (mode === 'join') await groups.join(hid, code, name); else await groups.start(hid, name);
+    groupFor = null;
+    render();
+    if (mode === 'join') { openHabitDetail(hid); toast('You are in'); }
+    else openInvite(hid, true);
+  } catch (e) {
+    const why = e && e.message;
+    toast(why === 'none' ? 'No group has that code' : why === 'full' ? 'That group is full'
+      : why === 'removed' || why === 'refused' ? 'That group is not open to you' : 'Could not reach the group \u2014 try again');
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+  } finally { groupBusy = false; }
+}
+function openInvite(hid, fresh) {
+  const g = groups.of(hid), h = S.habits.find(x => x.id === hid);
+  if (!g || !h) return;
+  openSheet(`<div class="sheet-head">
+      <h2 class="display-sm">${fresh ? 'the group is open' : 'invite someone'}</h2>
+      <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+    </div>
+    <div class="note" style="margin-bottom:12px">Give this code to the people you want in. In Daybook they open their own habit, find <i>together</i>, and choose <i>Join with a code</i>.</div>
+    <div class="codeplate"><div class="code" id="group-code">${esc(cloud.pretty(g.code))}</div></div>
+    <div class="pair" style="margin-top:12px">
+      <button class="btn ghost" data-act="group-copy" data-id="${hid}">Copy</button>
+      <button class="btn" data-act="group-share" data-id="${hid}">Send it</button>
+    </div>
+    <div class="note" style="margin-top:12px">Anyone with the code can join and see the group, so hand it over directly. Up to twelve people.</div>
+    <div style="height:9px"></div>
+    <button class="btn ghost" data-act="group-back" data-id="${hid}">Done</button>`);
+}
+
 /* ---------- 4. habit model ---------- */
 const activeHabits = () => S.habits.filter(h => !h.archived);
 
@@ -677,11 +1000,73 @@ function bestClean(h) {
 
 function toggle(h, k) {
   if (h.kind === 'quit') return;
+  if (hasGoal(h)) { setAmount(h, k, isDone(h, k) ? 0 : Math.max(h.goal, amountOf(h, k))); return; }
   S.log[h.id] = S.log[h.id] || {};
   if (S.log[h.id][k]) { delete S.log[h.id][k]; }
   else { S.log[h.id][k] = 1; if (S.mended[h.id]) delete S.mended[h.id][k]; }
+  linkTasks(h, k);
   save();
 }
+
+/* Amounts: a habit can ask for a number (20 pages) instead of a plain tick.
+   The number lives beside the log, and the log still holds the one fact every
+   other sum relies on: was the day kept. */
+const hasGoal = h => h.kind === 'build' && Number(h.goal) > 0;
+const fmtAmt = n => String(Math.round(n * 100) / 100);
+function amountOf(h, k) {
+  const n = S.amt[h.id] && S.amt[h.id][k];
+  if (n) return n;
+  return hasGoal(h) && S.log[h.id] && S.log[h.id][k] ? h.goal : 0;   // ticked before it had a number
+}
+function stepFor(goal) {
+  return goal <= 12 ? 1 : goal <= 60 ? 5 : goal <= 200 ? 10 : goal <= 1000 ? 50
+    : Math.pow(10, Math.floor(Math.log10(goal)) - 1);
+}
+function setAmount(h, k, n) {
+  n = clamp(Math.round(n * 100) / 100, 0, 999999);
+  S.amt[h.id] = S.amt[h.id] || {};
+  if (n > 0) S.amt[h.id][k] = n; else delete S.amt[h.id][k];
+  S.log[h.id] = S.log[h.id] || {};
+  if (n >= h.goal) { S.log[h.id][k] = 1; if (S.mended[h.id]) delete S.mended[h.id][k]; }
+  else delete S.log[h.id][k];
+  linkTasks(h, k);
+  save();
+}
+function totalAmount(h) {
+  return Object.keys(S.amt[h.id] || {}).reduce((sum, k) => sum + (Number(S.amt[h.id][k]) || 0), 0);
+}
+
+/* a task on the plan can stand for a habit: one mark keeps both */
+function linkTasks(h, k) {
+  const j = S.journal[k];
+  if (!j || !Array.isArray(j.goals)) return;
+  const done = isDone(h, k);
+  j.goals.forEach(g => { if (g.habit === h.id) g.done = done; });
+}
+function toggleTask(k, id) {
+  const g = ensureJournal(k).goals.find(x => x.id === id);
+  if (!g) return;
+  g.done = !g.done;
+  const h = g.habit && S.habits.find(x => x.id === g.habit && x.kind === 'build' && !x.archived);
+  if (h && k <= today() && k >= h.createdAt && isDone(h, k) !== g.done) toggle(h, k);   // saves
+  else save();
+}
+
+/* clock times are minutes since midnight */
+function clock(m) {
+  const h = Math.floor(m / 60), mm = m % 60;
+  return `${h % 12 || 12}${mm ? ':' + String(mm).padStart(2, '0') : ''} ${h < 12 ? 'am' : 'pm'}`;
+}
+const hhmm = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+const parseHHMM = v => {
+  const x = /^(\d{1,2}):(\d{2})/.exec(v || '');
+  return x ? clamp(Number(x[1]), 0, 23) * 60 + clamp(Number(x[2]), 0, 59) : null;
+};
+function span(mins) {
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return h ? (m ? `${h} h ${m}` : `${h} h`) : `${m} min`;
+}
+const cueLine = h => [h.cue, h.remind != null ? clock(h.remind) : ''].filter(Boolean).join(' \u00b7 ');
 
 /* current streak — only scheduled days count, today is a grace day */
 function currentStreak(h) {
@@ -1116,6 +1501,7 @@ let cursorDate = today();      // the day being looked at on the habits tab
 
 const TABS = [
   { id: 'habits',   label: 'habits',   icon: 'i-habits' },
+  { id: 'plan',     label: 'plan',     icon: 'i-plan' },
   { id: 'journal',  label: 'journal',  icon: 'i-journal' },
   { id: 'stats',    label: 'stats',    icon: 'i-stats' },
   { id: 'settings', label: 'settings', icon: 'i-settings' }
@@ -1324,8 +1710,21 @@ function habitCard(h, k, focus) {
   const weekly = isWeekly(h);
   const marks = weekly ? weekMarks(h, k, k) : 0;
   const sub = quit ? 'quitting'
-    : weekly ? `${Math.min(marks, h.perWeek)} of ${h.perWeek} this week${h.note ? ' \u00b7 ' + h.note : ''}`
-    : (h.note || '');
+    : [weekly ? `${Math.min(marks, h.perWeek)} of ${h.perWeek} this week` : '', cueLine(h), h.note || '']
+        .filter(Boolean).join(' \u00b7 ');
+
+  let amount = '';
+  if (hasGoal(h) && k <= t && k >= h.createdAt) {
+    const a = amountOf(h, k);
+    amount = `<div class="amount">
+      <button class="amount-btn" data-amt="-1" data-id="${h.id}" data-date="${k}" aria-label="Less" ${a <= 0 ? 'disabled' : ''}>${use('i-minus')}</button>
+      <button class="amount-read" data-amtset="${h.id}" data-date="${k}" aria-label="Set the amount">
+        <span class="amount-n"><b>${fmtAmt(a)}</b> / ${fmtAmt(h.goal)}${h.unit ? ' ' + esc(h.unit) : ''}</span>
+        <span class="amount-track"><i style="width:${clamp(a / h.goal, 0, 1) * 100}%"></i></span>
+      </button>
+      <button class="amount-btn" data-amt="1" data-id="${h.id}" data-date="${k}" aria-label="More">${use('i-plus')}</button>
+    </div>`;
+  }
 
   const cls = ['card'];
   if (focus) cls.push('focus');
@@ -1342,6 +1741,7 @@ function habitCard(h, k, focus) {
         ? `<button class="check ${isClean(h, k) ? 'on' : ''}" data-slip="${h.id}" aria-label="Record a slip">${use('i-check')}</button>`
         : `<button class="check ${done ? 'on' : ''} ${mended ? 'mend' : ''}" data-check="${h.id}" data-date="${k}" aria-label="${done ? 'Kept' : 'Mark kept'}">${use('i-check')}</button>`}
     </div>
+    ${amount}
     ${dots}
     <div class="card-foot">
       ${dueThisWeek >= 3
@@ -1424,6 +1824,478 @@ function viewJournal() {
     </section>`;
   }
   return html;
+}
+
+/* ---------- 10b. view: plan ---------- */
+/* The day drawn to scale: every task that has a time sits where it falls and
+   is as tall as it is long. Tasks are the same list the journal calls goals. */
+let planDate = today();
+const PLAN_AHEAD = 366;
+const HOUR_PX = 54;
+
+/* "gym 6pm 45m" -> { text: 'gym', at: 1080, dur: 45 } */
+function parseTaskLine(text) {
+  let s = ' ' + String(text || '').trim() + ' ';
+  let at = null, dur = null;
+  // lengths first, so "45m" is never read as a time of day
+  s = s.replace(/\s(?:for\s+)?(\d+(?:\.\d+)?)\s*(?:hours|hour|hrs|hr|h)\b(?:\s*(\d{1,2})\s*(?:minutes|mins|min|m)\b)?/i, (m, n, mm) => {
+    if (dur != null) return m;
+    dur = Math.round(parseFloat(n) * 60) + (mm ? Number(mm) : 0); return ' ';
+  });
+  s = s.replace(/\s(?:for\s+)?(\d{1,3})\s*(?:minutes|mins|min|m)\b/i, (m, n) => {
+    if (dur != null) return m;
+    dur = Number(n); return ' ';
+  });
+  // 6pm, 6:30 pm
+  s = s.replace(/\s(?:at\s+|@\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\.m\.|p\.m\.)(?=[\s,.;]|$)/i, (m, h, mm, ap) => {
+    h = Number(h); mm = Number(mm || 0);
+    if (at != null || h < 1 || h > 12 || mm > 59) return m;
+    at = ((h % 12) + (/^p/i.test(ap) ? 12 : 0)) * 60 + mm; return ' ';
+  });
+  // 18:30
+  if (at == null) s = s.replace(/\s(?:at\s+|@\s*)?([01]?\d|2[0-3]):([0-5]\d)(?=[\s,.;]|$)/, (m, h, mm) => {
+    if (at != null) return m;
+    at = Number(h) * 60 + Number(mm); return ' ';
+  });
+  // "at 7" — the small hours are taken to mean the afternoon
+  if (at == null) s = s.replace(/\s(?:at\s+|@\s*)(\d{1,2})(?=[\s,.;]|$)/i, (m, h) => {
+    h = Number(h);
+    if (at != null || h > 23) return m;
+    at = (h >= 1 && h <= 6 ? h + 12 : h) * 60; return ' ';
+  });
+  const clean = s.replace(/\s+/g, ' ').trim().replace(/^[,;]\s*|\s*[,;]$/g, '').trim();
+  return { text: clean || String(text || '').trim(), at, dur: dur != null ? clamp(dur, 5, 720) : null };
+}
+
+const tasksOf = k => (S.journal[k] && Array.isArray(S.journal[k].goals)) ? S.journal[k].goals : [];
+const linkedHabit = g => g.habit ? S.habits.find(h => h.id === g.habit && !h.archived && h.kind === 'build') : null;
+
+/* side-by-side lanes for tasks whose times overlap */
+function planLayout(timed) {
+  const items = timed.map(g => ({ g, s: g.at, e: g.at + Math.max(g.dur || 30, 30) }))
+    .sort((a, b) => a.s - b.s || b.e - a.e);
+  const out = [];
+  let cluster = [], end = -1;
+  const settle = () => {
+    const lanes = [];
+    cluster.forEach(it => {
+      let i = lanes.findIndex(free => free <= it.s);
+      if (i < 0) { i = lanes.length; lanes.push(0); }
+      lanes[i] = it.e; it.lane = i;
+    });
+    cluster.forEach(it => { it.lanes = lanes.length; out.push(it); });
+    cluster = []; end = -1;
+  };
+  items.forEach(it => {
+    if (cluster.length && it.s >= end) settle();
+    cluster.push(it); end = Math.max(end, it.e);
+  });
+  if (cluster.length) settle();
+  return out;
+}
+
+function taskSub(g) {
+  const h = linkedHabit(g);
+  return [g.at != null ? clock(g.at) : '', g.dur ? span(g.dur) : '', h ? (h.icon || '◦') + ' ' + h.name : '']
+    .filter(Boolean).join(' \u00b7 ');
+}
+
+function viewPlan() {
+  const k = planDate, t = today(), d = fromKey(k);
+  const tasks = tasksOf(k);
+  const timed = tasks.filter(g => g.at != null);
+  const loose = tasks.filter(g => g.at == null);
+  const done = tasks.filter(g => g.done).length;
+  const planned = timed.reduce((n, g) => n + (g.dur || 0), 0);
+  const label = k === t ? 'today' : k === addDays(t, 1) ? 'tomorrow' : k === addDays(t, -1) ? 'yesterday' : WEEKDAYS[d.getDay()];
+
+  let html = mastheadHTML({});
+  html += `<section class="datehead">
+    <div class="datehead-top">
+      <div class="eyebrow">the day, to scale</div>
+      ${k === t ? '<div class="note">today</div>'
+        : `<button class="note linkish" data-act="plan-today">${esc(label)} \u00b7 back to today</button>`}
+    </div>
+    <div class="datehead-main">
+      <button class="datenav" data-act="plan-prev" aria-label="Previous day">${use('i-left')}</button>
+      <h1 class="display">${d.getDate()} ${MONTHS[d.getMonth()]}</h1>
+      <button class="datenav" data-act="plan-next" aria-label="Next day" ${k >= addDays(t, PLAN_AHEAD) ? 'disabled' : ''}>${use('i-right')}</button>
+    </div>
+  </section>`;
+  html += '<hr class="rule">';
+
+  // one line in, one task out
+  html += `<section class="panel">
+    <div class="panel-head">
+      <div class="eyebrow">tasks</div>
+      <div class="note" id="plan-count">${tasks.length ? `${done} of ${tasks.length} done${planned ? ' \u00b7 ' + span(planned) + ' planned' : ''}` : 'nothing yet'}</div>
+    </div>
+    <div class="add-goal first">
+      ${use('i-plus', '')}
+      <input type="text" id="new-task" placeholder="gym 6pm 45m" enterkeyhint="done" autocomplete="off" aria-label="Add a task">
+    </div>`;
+  const offer = activeHabits().filter(h => h.kind === 'build' && k >= h.createdAt && isScheduled(h, k)
+    && !isDone(h, k) && !tasks.some(g => g.habit === h.id));
+  if (offer.length) {
+    html += `<div class="quickdays" style="margin-top:11px">
+      ${offer.slice(0, 8).map(h => `<button data-planhabit="${h.id}">+ ${esc(h.icon || '◦')} ${esc(h.name)}</button>`).join('')}
+    </div>`;
+  }
+  html += `</section>`;
+
+  if (timed.length) {
+    const laid = planLayout(timed);
+    let from = Math.floor(Math.min(...laid.map(x => x.s)) / 60);
+    let to = Math.ceil(Math.max(...laid.map(x => x.e)) / 60);
+    const now = new Date(), nowMin = now.getHours() * 60 + now.getMinutes();
+    const showNow = k === t && nowMin >= (from - 2) * 60 && nowMin <= (to + 2) * 60;
+    if (showNow) { from = Math.min(from, Math.floor(nowMin / 60)); to = Math.max(to, Math.ceil((nowMin + 1) / 60)); }
+    from = clamp(from, 0, 23); to = clamp(Math.max(to, from + 3), 1, 24);
+    if (to - from < 3) from = Math.max(0, to - 3);
+    const y = m => (m - from * 60) / 60 * HOUR_PX;
+    let scale = `<div class="scale" style="height:${(to - from) * HOUR_PX + 14}px">`;
+    for (let h = from; h <= to; h++) {
+      scale += `<div class="scale-hour" style="top:${y(h * 60) + 7}px"><span>${h === 24 ? '12 am' : clock(h * 60)}</span></div>`;
+    }
+    for (const it of laid) {
+      const g = it.g, tall = Math.max(it.e - it.s, 30) / 60 * HOUR_PX - 3;
+      scale += `<div class="block ${g.done ? 'done' : ''} ${tall < 44 ? 'slim' : ''} ${it.lanes > 1 ? 'narrow' : ''}" style="top:${y(it.s) + 8}px;height:${tall}px;left:calc(54px + (100% - 54px) * ${it.lane} / ${it.lanes});width:calc((100% - 54px) / ${it.lanes} - 4px)">
+        <button class="goal-box ${g.done ? 'on' : ''}" data-task="${g.id}" aria-label="${g.done ? 'Done' : 'Mark done'}">${use('i-check')}</button>
+        <button class="block-body" data-taskopen="${g.id}">
+          <span class="block-t">${esc(g.text)}</span>
+          <span class="block-s">${esc(taskSub(g))}</span>
+        </button>
+      </div>`;
+    }
+    if (showNow) scale += `<div class="scale-now" style="top:${y(nowMin) + 7}px"><i></i></div>`;
+    scale += '</div>';
+    html += `<section class="panel plan-scale">${scale}</section>`;
+  }
+
+  if (loose.length) {
+    html += `<section class="panel">
+      <div class="panel-head"><div class="eyebrow">whenever</div><div class="note">no set time</div></div>
+      ${loose.map(g => `<div class="goal ${g.done ? 'done' : ''}">
+        <button class="goal-box ${g.done ? 'on' : ''}" data-task="${g.id}" aria-label="${g.done ? 'Done' : 'Mark done'}">${use('i-check')}</button>
+        <button class="goal-text task-open" data-taskopen="${g.id}">${esc(g.text)}${taskSub(g) ? `<small>${esc(taskSub(g))}</small>` : ''}</button>
+      </div>`).join('')}
+    </section>`;
+  }
+  if (!tasks.length) {
+    html += `<p class="note plan-hint">Write a task and it lands on the day. Add a time, like <i>6pm</i>, and a length, like <i>45m</i>, and it is drawn where it falls. Tap a task to link it to a habit.</p>`;
+  }
+
+  html += `<section class="panel">
+    <div class="panel-head">
+      <div class="eyebrow">routines</div>
+      <button class="note linkish" data-act="new-routine">new routine</button>
+    </div>
+    ${S.routines.length ? S.routines.map(r => {
+      const mins = r.steps.reduce((n, s) => n + (Number(s.mins) || 0), 0);
+      return `<div class="srow rt">
+        <button class="srow-t" data-routine="${r.id}">${esc(r.name)}
+          <small>${r.steps.length} step${r.steps.length === 1 ? '' : 's'}${mins ? ' \u00b7 ' + span(mins) : ''}</small></button>
+        <button class="pill solid" data-begin="${r.id}">begin</button>
+      </div>`;
+    }).join('') : '<div class="note" style="margin-bottom:6px">Keep the steps of a morning or a wind-down together, each with its own timer.</div>'}
+    <button class="srow" data-act="stopwatch">
+      <div class="srow-t">Stopwatch<small>${watch.anchor ? 'running \u00b7 ' + fmtClock(watchElapsed()) : watch.spent ? 'paused at ' + fmtClock(watchElapsed()) : 'for anything unplanned'}</small></div>
+      ${use('i-right', 'srow-chev')}
+    </button>
+  </section>`;
+  return html;
+}
+
+function addTaskFrom(input) {
+  const raw = (input.value || '').trim();
+  if (!raw) return false;
+  const p = parseTaskLine(raw);
+  const g = { id: uid(), text: p.text.slice(0, 200), done: false };
+  if (p.at != null) g.at = p.at;
+  if (p.dur != null) g.dur = p.dur;
+  ensureJournal(planDate).goals.push(g);
+  input.value = '';
+  save(); render();
+  return true;
+}
+function planHabit(id) {
+  const h = S.habits.find(x => x.id === id);
+  if (!h) return;
+  const g = { id: uid(), text: h.name, done: isDone(h, planDate), habit: h.id };
+  if (h.remind != null) g.at = h.remind;
+  if (hasGoal(h) && /^min/i.test(h.unit || '')) g.dur = clamp(Math.round(h.goal), 5, 720);
+  ensureJournal(planDate).goals.push(g);
+  save(); render();
+}
+
+/* --- one task --- */
+let tDraft = null;
+function openTask(k, id) {
+  const g = tasksOf(k).find(x => x.id === id);
+  if (!g) return;
+  tDraft = { k, id, text: g.text, at: g.at != null ? g.at : null, dur: g.dur || null, habit: linkedHabit(g) ? g.habit : '' };
+  renderTask();
+}
+function renderTask(inPlace) {
+  const d = tDraft;
+  const habits = activeHabits().filter(h => h.kind === 'build');
+  let html = `<div class="sheet-head">
+    <h2 class="display-sm">a task</h2>
+    <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+  </div>
+  <div class="field">
+    <label class="eyebrow">what is it</label>
+    <input class="input" id="t-text" value="${esc(d.text)}" enterkeyhint="done" autocomplete="off" maxlength="200">
+  </div>
+  <div class="field">
+    <label class="eyebrow">when</label>
+    <input class="input" id="t-at" type="time" value="${d.at != null ? hhmm(d.at) : ''}" aria-label="Time">
+    ${d.at != null ? '<div class="note" style="margin-top:7px"><button class="linkish" data-act="task-notime" style="padding-left:0">no set time</button></div>' : ''}
+  </div>
+  <div class="field">
+    <label class="eyebrow">how long</label>
+    <div class="quickdays" style="margin-top:0">
+      ${[15, 30, 45, 60, 90, 120].map(n => `<button data-dur="${n}" class="${d.dur === n ? 'on' : ''}">${span(n)}</button>`).join('')}
+      ${d.dur && ![15, 30, 45, 60, 90, 120].includes(d.dur) ? `<button data-dur="${d.dur}" class="on">${span(d.dur)}</button>` : ''}
+    </div>
+  </div>`;
+  if (habits.length) {
+    html += `<div class="field">
+      <label class="eyebrow">counts toward a habit</label>
+      <div class="quickdays" style="margin-top:0">
+        ${habits.map(h => `<button data-link="${h.id}" class="${d.habit === h.id ? 'on' : ''}">${esc(h.icon || '◦')} ${esc(h.name)}</button>`).join('')}
+      </div>
+      <div class="note" style="margin-top:9px">Finishing this marks the habit, and marking the habit finishes this.</div>
+    </div>`;
+  }
+  html += `<button class="btn" data-act="save-task">Save</button>
+    <div style="height:9px"></div>
+    <button class="btn ghost" data-act="task-cal">Add to Calendar</button>
+    <div style="height:9px"></div>
+    <button class="btn danger" data-act="delete-task">Delete</button>`;
+  inPlace ? updateSheet(html) : openSheet(html);
+}
+function captureTask() {
+  if (!tDraft) return;
+  const t = $('#t-text'); if (t) tDraft.text = t.value;
+  const a = $('#t-at'); if (a) tDraft.at = parseHHMM(a.value);
+}
+function saveTask(quiet) {
+  captureTask();
+  const d = tDraft, g = d && tasksOf(d.k).find(x => x.id === d.id);
+  if (!g) { closeSheet(); return null; }
+  const text = (d.text || '').trim();
+  if (!text) { toast('Give it a few words'); return null; }
+  g.text = text.slice(0, 200);
+  if (d.at != null) g.at = d.at; else delete g.at;
+  if (d.dur) g.dur = d.dur; else delete g.dur;
+  const was = g.habit || '';
+  if (d.habit) g.habit = d.habit; else delete g.habit;
+  const h = linkedHabit(g);
+  if (h && was !== h.id && d.k <= today() && d.k >= h.createdAt) {
+    // newly tied together: whichever is already done carries the other
+    if (g.done && !isDone(h, d.k)) toggle(h, d.k); else g.done = isDone(h, d.k);
+  }
+  save();
+  if (!quiet) { closeSheet(); render(); }
+  return g;
+}
+function taskICS(k, g) {
+  return buildICS({ uid: 'task-' + g.id, title: g.text, date: k, at: g.at != null ? g.at : null,
+    dur: g.dur || 30, alarm: g.at != null, note: 'From Daybook' });
+}
+
+/* --- routines: steps kept together, each with its own timer --- */
+let rDraft = null;
+function openRoutineEditor(id) {
+  const r = id ? S.routines.find(x => x.id === id) : null;
+  rDraft = r ? JSON.parse(JSON.stringify(r))
+    : { id: null, name: '', steps: [{ id: uid(), text: '', mins: 5 }, { id: uid(), text: '', mins: 5 }] };
+  renderRoutineEditor();
+}
+function renderRoutineEditor(inPlace) {
+  const d = rDraft;
+  let html = `<div class="sheet-head">
+    <h2 class="display-sm">${d.id ? 'edit routine' : 'a new routine'}</h2>
+    <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+  </div>
+  <div class="field">
+    <label class="eyebrow">what is it called</label>
+    <input class="input" id="r-name" value="${esc(d.name)}" placeholder="morning" autocomplete="off" maxlength="40">
+  </div>
+  <div class="field">
+    <label class="eyebrow">steps, in order</label>
+    ${d.steps.map((s, i) => `<div class="steprow">
+      <input class="input" data-steptext="${s.id}" value="${esc(s.text)}" placeholder="${['stretch', 'make the bed', 'read', 'write a line', 'tidy up'][i % 5]}" autocomplete="off" maxlength="60" aria-label="Step ${i + 1}">
+      <input class="input mins" data-stepmins="${s.id}" type="number" inputmode="numeric" min="0" max="240" value="${Number(s.mins) > 0 ? s.mins : ''}" placeholder="–" aria-label="Minutes">
+      <span class="note">min</span>
+      <button class="round" data-stepdel="${s.id}" aria-label="Remove step" ${d.steps.length <= 1 ? 'disabled' : ''}>${use('i-x')}</button>
+    </div>`).join('')}
+    <button class="note linkish" data-act="step-add" style="padding-left:0;margin-top:6px">add a step</button>
+    <div class="note" style="margin-top:9px">Leave the minutes empty and that step simply counts up until you move on.</div>
+  </div>
+  <button class="btn" data-act="save-routine">${d.id ? 'Save' : 'Keep this routine'}</button>`;
+  if (d.id) html += `<div style="height:9px"></div><button class="btn danger" data-act="delete-routine">Delete routine</button>`;
+  inPlace ? updateSheet(html) : openSheet(html);
+}
+function captureRoutine() {
+  if (!rDraft) return;
+  const n = $('#r-name'); if (n) rDraft.name = n.value;
+  rDraft.steps.forEach(s => {
+    const t = document.querySelector(`[data-steptext="${s.id}"]`); if (t) s.text = t.value;
+    const m = document.querySelector(`[data-stepmins="${s.id}"]`); if (m) s.mins = clamp(Math.round(Number(m.value) || 0), 0, 240);
+  });
+}
+function saveRoutine() {
+  captureRoutine();
+  const name = (rDraft.name || '').trim();
+  const steps = rDraft.steps.map(s => ({ id: s.id, text: (s.text || '').trim().slice(0, 60), mins: s.mins || 0 })).filter(s => s.text);
+  if (!name) { toast('Give it a name'); const n = $('#r-name'); if (n) n.focus(); return; }
+  if (!steps.length) { toast('Write at least one step'); return; }
+  const r = { id: rDraft.id || uid(), name: name.slice(0, 40), steps };
+  const i = S.routines.findIndex(x => x.id === r.id);
+  if (i > -1) S.routines[i] = r; else S.routines.push(r);
+  rDraft = null;
+  save(); closeSheet(); render();
+  toast('Kept on the page');
+}
+
+/* --- timers: always worked out from the clock, so locking the phone or
+       switching apps never loses time --- */
+function fmtClock(ms, tenths) {
+  const total = Math.max(0, ms), s = Math.floor(total / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const base = (h ? h + ':' + String(m).padStart(2, '0') : String(m)) + ':' + String(sec).padStart(2, '0');
+  return tenths ? base + '.' + Math.floor((total % 1000) / 100) : base;
+}
+let audio = null;
+function primeSound() {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+  } catch (e) {}
+}
+function chime(times) {
+  if (navigator.vibrate) navigator.vibrate(times > 1 ? [60, 80, 60] : 60);
+  if (!audio) return;
+  try {
+    for (let i = 0; i < (times || 1); i++) {
+      const at = audio.currentTime + i * 0.42;
+      const osc = audio.createOscillator(), gain = audio.createGain();
+      osc.type = 'sine'; osc.frequency.value = i % 2 ? 1174.7 : 880;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(0.22, at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.6);
+      osc.connect(gain); gain.connect(audio.destination);
+      osc.start(at); osc.stop(at + 0.65);
+    }
+  } catch (e) {}
+}
+let wake = null;
+function keepAwake(on) {
+  try {
+    if (on && navigator.wakeLock) navigator.wakeLock.request('screen').then(w => { wake = w; }).catch(() => {});
+    else if (!on && wake) { wake.release().catch(() => {}); wake = null; }
+  } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && (run && !run.finished && run.anchor || watch.anchor && sheetEl && sheetEl.dataset.sheet === 'watch')) keepAwake(true);
+});
+
+let run = null;                     // the routine in progress
+const runElapsed = () => run.spent + (run.anchor ? Date.now() - run.anchor : 0);
+function beginRoutine(id) {
+  const r = S.routines.find(x => x.id === id);
+  if (!r || !r.steps.length) return;
+  run = { name: r.name, steps: r.steps.map(s => ({ text: s.text, ms: Math.max(0, Number(s.mins) || 0) * 60000 })),
+          i: 0, spent: 0, anchor: Date.now(), rang: false, total: 0, finished: false };
+  primeSound(); keepAwake(true);
+  renderRunner();
+}
+function renderRunner(inPlace) {
+  if (!run) return;
+  let html;
+  if (run.finished) {
+    html = `<div class="sheet-head">
+      <h2 class="display-sm">${esc(run.name)}</h2>
+      <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+    </div>
+    <div class="run">
+      <div class="eyebrow">done</div>
+      <div class="run-clock" id="run-clock">${fmtClock(run.total)}</div>
+      <div class="note">${run.steps.length} step${run.steps.length === 1 ? '' : 's'}, start to finish</div>
+    </div>
+    <button class="btn" data-act="close-sheet">Close</button>`;
+  } else {
+    const s = run.steps[run.i], last = run.i === run.steps.length - 1;
+    html = `<div class="sheet-head">
+      <div class="eyebrow" style="overflow-wrap:anywhere">${esc(run.name)} \u00b7 step ${run.i + 1} of ${run.steps.length}</div>
+      <button class="round" data-act="run-stop" aria-label="Stop the routine">${use('i-x')}</button>
+    </div>
+    <div class="run">
+      <div class="display-sm run-step">${esc(s.text)}</div>
+      <div class="run-clock" id="run-clock">0:00</div>
+      <div class="run-bar"><i id="run-fill"></i></div>
+      <div class="note" id="run-note">${s.ms ? 'of ' + span(Math.round(s.ms / 60000)) : 'no set time'}</div>
+    </div>
+    <div class="pair">
+      <button class="btn ghost" data-act="run-pause">${run.anchor ? 'Pause' : 'Resume'}</button>
+      <button class="btn" data-act="run-next">${last ? 'Finish' : 'Next step'}</button>
+    </div>
+    ${last ? '' : `<div class="run-next">
+      <div class="eyebrow" style="margin-bottom:6px">then</div>
+      ${run.steps.slice(run.i + 1).map(x => `<div class="rrow"><div class="rrow-t">${esc(x.text)}</div><div class="rrow-v">${x.ms ? span(Math.round(x.ms / 60000)) : ''}</div></div>`).join('')}
+    </div>`}`;
+  }
+  inPlace ? updateSheet(html) : openSheet(html, { sticky: true, kind: 'run', tick: paintRunner, closed: () => { run = null; keepAwake(false); } });
+  paintRunner();
+}
+function paintRunner() {
+  if (!run || run.finished) return;
+  const c = $('#run-clock'), f = $('#run-fill'), n = $('#run-note');
+  if (!c) return;
+  const s = run.steps[run.i], el = runElapsed(), left = s.ms - el;
+  if (!s.ms) { c.textContent = fmtClock(el); return; }
+  c.textContent = left > 0 ? fmtClock(Math.ceil(left / 1000) * 1000) : '+' + fmtClock(-left);
+  c.classList.toggle('over', left <= 0);
+  if (f) f.style.width = clamp(el / s.ms, 0, 1) * 100 + '%';
+  if (left <= 0 && !run.rang) {
+    run.rang = true; chime(1);
+    if (n) n.textContent = 'time \u2014 move on when you are ready';
+  }
+}
+function runNext() {
+  if (!run || run.finished) return;
+  run.total += runElapsed();
+  run.i++; run.spent = 0; run.rang = false;
+  if (run.i >= run.steps.length) { run.finished = true; run.anchor = null; chime(2); keepAwake(false); }
+  else run.anchor = Date.now();
+  renderRunner(true);
+}
+function runPause() {
+  if (!run || run.finished) return;
+  if (run.anchor) { run.spent += Date.now() - run.anchor; run.anchor = null; }
+  else run.anchor = Date.now();
+  renderRunner(true);
+}
+
+const watch = { anchor: null, spent: 0 };          // the stopwatch runs on behind a closed sheet
+const watchElapsed = () => watch.spent + (watch.anchor ? Date.now() - watch.anchor : 0);
+function openStopwatch(inPlace) {
+  const html = `<div class="sheet-head">
+    <h2 class="display-sm">stopwatch</h2>
+    <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+  </div>
+  <div class="run">
+    <div class="run-clock" id="sw-clock">${fmtClock(watchElapsed(), true)}</div>
+    <div class="note">${watch.anchor ? 'running \u2014 it keeps counting if you close this' : watch.spent ? 'paused' : 'ready'}</div>
+  </div>
+  <div class="pair">
+    <button class="btn ghost" data-act="sw-reset" ${watch.anchor || watch.spent ? '' : 'disabled'}>Reset</button>
+    <button class="btn" data-act="sw-toggle">${watch.anchor ? 'Pause' : watch.spent ? 'Resume' : 'Start'}</button>
+  </div>`;
+  const paint = () => { const c = $('#sw-clock'); if (c) c.textContent = fmtClock(watchElapsed(), true); };
+  inPlace ? updateSheet(html) : openSheet(html, { kind: 'watch', tick: paint, every: 100, closed: () => { keepAwake(false); if (view === 'plan') render(); } });
 }
 
 /* ---------- 11. view: stats ---------- */
@@ -1696,17 +2568,24 @@ function daysLabel(days) {
 
 /* ---------- 13. sheets ---------- */
 let sheetEl = null, scrimEl = null;
-function openSheet(html) {
+let sheetTick = null, sheetClosed = null;
+/* opts: sticky (a tap outside does not close it), kind (a label on the sheet),
+   tick + every (a clock to repaint while it is open), closed (run when it goes) */
+function openSheet(html, opts) {
   closeSheet();
+  opts = opts || {};
   scrimEl = document.createElement('div');
   scrimEl.className = 'scrim';
-  scrimEl.addEventListener('click', closeSheet);
+  if (!opts.sticky) scrimEl.addEventListener('click', closeSheet);
   sheetEl = document.createElement('div');
   sheetEl.className = 'sheet';
+  if (opts.kind) sheetEl.dataset.sheet = opts.kind;
   sheetEl.innerHTML = `<div class="grabber"></div>` + html;
   document.body.appendChild(scrimEl);
   document.body.appendChild(sheetEl);
   document.body.style.overflow = 'hidden';
+  if (opts.tick) sheetTick = setInterval(opts.tick, opts.every || 250);
+  sheetClosed = opts.closed || null;
 }
 /* swap a sheet's contents without re-opening it */
 function updateSheet(html) {
@@ -1724,10 +2603,13 @@ function updateSheet(html) {
   });
 }
 function closeSheet() {
+  if (sheetTick) { clearInterval(sheetTick); sheetTick = null; }
   if (sheetEl) sheetEl.remove();
   if (scrimEl) scrimEl.remove();
   sheetEl = scrimEl = null;
   document.body.style.overflow = '';
+  const after = sheetClosed; sheetClosed = null;
+  if (after) after();
 }
 
 const ICONS = ['◦','✓︎','☾︎','☀︎','✚','✦','❖','♢','✎︎','✿','☘︎','♫','⚑︎','⌂','☂︎','⚘','◈','⟡','✱','❉','△','⬡','✤','✧'];
@@ -1738,7 +2620,8 @@ function openHabitEditor(id) {
   draft = existing
     ? JSON.parse(JSON.stringify(existing))
     : { id: null, name: '', note: '', icon: '◦', kind: 'build', days: [0,1,2,3,4,5,6],
-        sched: 'days', perWeek: 1, when: 'any', resets: [], createdAt: today(), archived: false };
+        sched: 'days', perWeek: 1, when: 'any', goal: 0, unit: '', cue: '', remind: null,
+        resets: [], createdAt: today(), archived: false };
   renderEditor();
 }
 
@@ -1815,6 +2698,29 @@ function renderEditor(inPlace) {
         <button data-when="evening" class="${draft.when === 'evening' ? 'on' : ''}">night</button>
       </div>
     </div>`;
+
+    html += `<div class="field">
+      <label class="eyebrow">count an amount</label>
+      <div class="pair">
+        <input class="input" id="h-goal" type="number" inputmode="decimal" min="0" step="any" value="${draft.goal > 0 ? esc(fmtAmt(draft.goal)) : ''}" placeholder="no number" autocomplete="off" aria-label="How much a day">
+        <input class="input" id="h-unit" value="${esc(draft.unit || '')}" placeholder="pages" maxlength="14" autocomplete="off" autocapitalize="off" aria-label="Unit">
+      </div>
+      <div class="quickdays">
+        ${['pages', 'minutes', 'km', 'glasses', 'reps'].map(u =>
+          `<button data-unit="${u}" class="${draft.unit === u ? 'on' : ''}">${u}</button>`).join('')}
+      </div>
+      <div class="note" style="margin-top:9px">Leave the number empty for a plain tick. With one, the day is kept when you reach it.</div>
+    </div>`;
+
+    html += `<div class="field">
+      <label class="eyebrow">a reminder</label>
+      <div class="pair">
+        <input class="input" id="h-cue" value="${esc(draft.cue || '')}" placeholder="after dinner" maxlength="40" autocomplete="off" aria-label="Cue">
+        <input class="input" id="h-remind" type="time" value="${draft.remind != null ? hhmm(draft.remind) : ''}" aria-label="Time">
+      </div>
+      <div class="note" style="margin-top:9px">A cue ties it to something you already do. Add a time and the habit's page can put a repeating alert in your Calendar.
+        ${draft.remind != null ? '<button class="linkish" data-act="clear-remind" style="padding-left:4px">no time</button>' : ''}</div>
+    </div>`;
   } else {
     html += `<div class="field">
       <label class="eyebrow">clean since</label>
@@ -1876,6 +2782,35 @@ function openHabitDetail(id, inPlace) {
     </section>`;
   }
 
+  if (hasGoal(h)) {
+    const sum = totalAmount(h), shown = Object.keys(S.amt[h.id] || {}).length;
+    html += `<section class="panel">
+      <div class="panel-head">
+        <div class="eyebrow">amount</div>
+        <div class="note">${fmtAmt(h.goal)}${h.unit ? ' ' + esc(h.unit) : ''} a day</div>
+      </div>
+      <div class="bigstat"><div class="n">${fmtAmt(sum)}</div><div class="u">${h.unit ? esc(h.unit) + ' in all' : 'in all'}</div></div>
+      ${shown ? `<div class="note" style="margin-top:6px">about ${fmtAmt(sum / shown)} on a day you showed up</div>` : ''}
+    </section>`;
+  }
+
+  if (!quit) {
+    const line = cueLine(h);
+    html += `<section class="panel">
+      <div class="panel-head">
+        <div class="eyebrow">reminder</div>
+        <div class="note">${line ? esc(line) : 'none set'}</div>
+      </div>
+      ${h.remind != null
+        ? `<button class="btn ghost" data-act="remind-cal" data-id="${h.id}">Add the alert to Calendar</button>
+           <div class="note" style="margin-top:9px">A repeating event with an alert at ${clock(h.remind)}, so your phone reminds you even when Daybook is closed.
+             <button class="linkish" data-act="remind-share" data-id="${h.id}" style="padding-left:4px">share the file instead</button></div>`
+        : `<button class="btn ghost" data-edit="${h.id}">${line ? 'Add a time' : 'Set a cue or a time'}</button>`}
+    </section>`;
+  }
+
+  if (!quit && groups.can) html += groupPanel(h);
+
   const yg = yearGrid(h);
   html += `<section class="panel">
     <div class="panel-head"><div class="note">this habit, this year:</div></div>
@@ -1906,6 +2841,103 @@ function openHabitDetail(id, inPlace) {
 
   inPlace ? updateSheet(html) : openSheet(html);
   sheetEl.dataset.detail = h.id;
+  // a habit kept together: look for news each time its page is opened
+  if (!inPlace && groups.of(h.id)) groups.sync(h.id).then(() => repaintGroup(h.id));
+}
+
+/* type an exact amount */
+let amtFor = null;
+function openAmount(id, k) {
+  const h = S.habits.find(x => x.id === id);
+  if (!h || !hasGoal(h)) return;
+  amtFor = { id, k };
+  const a = amountOf(h, k);
+  openSheet(`<div class="sheet-head">
+      <h2 class="display-sm" style="overflow-wrap:anywhere">${esc(h.name)}</h2>
+      <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+    </div>
+    <div class="field">
+      <label class="eyebrow">how much${h.unit ? ' \u00b7 ' + esc(h.unit) : ''}</label>
+      <input class="input" id="amt-input" type="number" inputmode="decimal" min="0" step="any" value="${a ? esc(fmtAmt(a)) : ''}" placeholder="0" autocomplete="off">
+      <div class="note" style="margin-top:9px">${k === today() ? 'Today' : esc(k)} \u00b7 kept at ${fmtAmt(h.goal)}${h.unit ? ' ' + esc(h.unit) : ''}</div>
+    </div>
+    <button class="btn" data-act="amount-save">Save</button>`);
+  const inp = $('#amt-input'); if (inp) { try { inp.focus(); inp.select(); } catch (e) {} }
+}
+function saveAmount() {
+  if (!amtFor) return;
+  const h = S.habits.find(x => x.id === amtFor.id), inp = $('#amt-input');
+  if (!h || !inp) { closeSheet(); return; }
+  const n = Number(inp.value);
+  if (inp.value.trim() !== '' && !(n >= 0)) { toast('That is not a number'); return; }
+  setAmount(h, amtFor.k, n || 0);
+  amtFor = null;
+  closeSheet(); render();
+}
+
+/* Calendar files. A web page cannot ring on its own once it is closed, so a
+   reminder is handed to the phone's Calendar as a small standard .ics file. */
+function icsText(v) { return String(v).replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n').replace(/([,;])/g, '\\$1'); }
+function icsFold(line) {
+  const out = [];
+  let rest = line;
+  while (rest.length > 72) { out.push(rest.slice(0, 72)); rest = ' ' + rest.slice(72); }
+  out.push(rest);
+  return out.join('\r\n');
+}
+const ICS_DAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+/* ev: { uid, title, date, at (minutes or null = all day), dur, rrule, alarm, note } */
+function buildICS(ev) {
+  const day = k => k.replace(/-/g, '');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  const L = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Daybook//Daybook//EN', 'CALSCALE:GREGORIAN',
+    'BEGIN:VEVENT', 'UID:' + ev.uid + '@daybook', 'DTSTAMP:' + stamp];
+  if (ev.at == null) {
+    L.push('DTSTART;VALUE=DATE:' + day(ev.date), 'DTEND;VALUE=DATE:' + day(addDays(ev.date, 1)));
+  } else {
+    // no time zone on purpose: 7 pm stays 7 pm wherever the phone is
+    L.push('DTSTART:' + day(ev.date) + 'T' + hhmm(ev.at).replace(':', '') + '00', 'DURATION:PT' + (ev.dur || 15) + 'M');
+  }
+  if (ev.rrule) L.push('RRULE:' + ev.rrule);
+  L.push('SUMMARY:' + icsText(ev.title));
+  if (ev.note) L.push('DESCRIPTION:' + icsText(ev.note));
+  if (ev.alarm) L.push('BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + icsText(ev.title), 'TRIGGER:PT0M', 'END:VALARM');
+  L.push('END:VEVENT', 'END:VCALENDAR');
+  return L.map(icsFold).join('\r\n') + '\r\n';
+}
+function habitICS(h) {
+  const weekly = isWeekly(h) || h.days.length === 7;
+  let start = today();
+  if (!weekly) for (let i = 0; i < 7 && !h.days.includes(dow(start)); i++) start = addDays(start, 1);
+  const title = (h.cue ? h.cue.charAt(0).toUpperCase() + h.cue.slice(1) + ' \u2014 ' : '') + h.name;
+  return buildICS({
+    uid: 'habit-' + h.id, title, date: start, at: h.remind, dur: 15, alarm: true,
+    rrule: weekly ? 'FREQ=DAILY' : 'FREQ=WEEKLY;BYDAY=' + h.days.map(d => ICS_DAYS[d]).join(','),
+    note: [hasGoal(h) ? fmtAmt(h.goal) + (h.unit ? ' ' + h.unit : '') : '', h.note || '', 'From Daybook'].filter(Boolean).join(' \u00b7 ')
+  });
+}
+function calendarName(text) {
+  return (String(text).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || 'daybook') + '.ics';
+}
+let lastICS = null;                 // what was last handed over, for checking
+function handCalendar(ics, name, share) {
+  lastICS = { ics, name };
+  let file = null;
+  try { file = new File([ics], name, { type: 'text/calendar' }); } catch (e) {}
+  if (share && file && navigator.canShare && navigator.canShare({ files: [file] })) {
+    navigator.share({ files: [file] }).catch(() => {});
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+function remindToCalendar(id, share) {
+  const h = S.habits.find(x => x.id === id);
+  if (!h || h.remind == null) return;
+  handCalendar(habitICS(h), calendarName(h.name), share);
 }
 
 function openManage() {
@@ -2174,6 +3206,8 @@ async function restoreSnapshot(key) {
   adopt(data, 'before going back');
 }
 function eraseEverything() {
+  Object.keys(S.groups || {}).forEach(hid => groups.forget(hid));   // step out of any groups
+  groups.wipe();
   cloud.destroy();                                  // the online copy goes too
   S = DEFAULTS();
   try { localStorage.removeItem(RESCUE); localStorage.removeItem(REVIEW); } catch (e) {}
@@ -2191,6 +3225,7 @@ function render() {
   const y = window.scrollY;
   app.innerHTML =
       view === 'habits'   ? viewHabits()
+    : view === 'plan'     ? viewPlan()
     : view === 'journal'  ? viewJournal()
     : view === 'stats'    ? viewStats()
     :                       viewSettings();
@@ -2212,6 +3247,35 @@ document.addEventListener('click', e => {
     if (again) window.scrollTo({ top: 0, behavior: 'smooth' });
     return;
   }
+
+  // count an amount up or down
+  const amt = hit('[data-amt]');
+  if (amt) {
+    e.stopPropagation();
+    const h = S.habits.find(x => x.id === amt.dataset.id);
+    if (!h || !hasGoal(h)) return;
+    const k = amt.dataset.date, was = isDone(h, k);
+    const step = stepFor(h.goal), dir = Number(amt.dataset.amt), a = amountOf(h, k);
+    // land on the step marks, and on the goal itself on the way past
+    let next = dir > 0 ? Math.floor(a / step + 1e-9) * step + step : Math.ceil(a / step - 1e-9) * step - step;
+    if (dir > 0 && a < h.goal && next > h.goal) next = h.goal;
+    if (dir < 0 && a > h.goal && next < h.goal) next = h.goal;
+    setAmount(h, k, next);
+    if (!was && isDone(h, k) && navigator.vibrate) navigator.vibrate(8);
+    render();
+    return;
+  }
+  const amtSet = hit('[data-amtset]');
+  if (amtSet) {
+    e.stopPropagation();
+    openAmount(amtSet.dataset.amtset, amtSet.dataset.date);
+    return;
+  }
+  if (hit('[data-act="amount-save"]')) { saveAmount(); return; }
+  const cal = hit('[data-act="remind-cal"]');
+  if (cal) { remindToCalendar(cal.dataset.id, false); return; }
+  const calShare = hit('[data-act="remind-share"]');
+  if (calShare) { remindToCalendar(calShare.dataset.id, true); return; }
 
   // check off a habit
   const chk = hit('[data-check]');
@@ -2306,6 +3370,15 @@ document.addEventListener('click', e => {
     draft.perWeek = clamp(draft.perWeek + Number(per.dataset.per), 1, 6);
     captureEditor(); renderEditor(true); return;
   }
+  const unitBtn = hit('[data-unit]');
+  if (unitBtn && draft) {
+    captureEditor();
+    draft.unit = draft.unit === unitBtn.dataset.unit ? '' : unitBtn.dataset.unit;
+    renderEditor(true); return;
+  }
+  if (hit('[data-act="clear-remind"]') && draft) {
+    captureEditor(); draft.remind = null; renderEditor(true); return;
+  }
   const whenBtn = hit('[data-when]');
   if (whenBtn && draft) { draft.when = whenBtn.dataset.when; captureEditor(); renderEditor(true); return; }
   const preset = hit('[data-preset]');
@@ -2323,17 +3396,165 @@ document.addEventListener('click', e => {
   if (hit('[data-act="delete-habit"]')) {
     if (!confirm('Delete this habit and every mark on it? This cannot be undone.')) return;
     S.habits = S.habits.filter(x => x.id !== draft.id);
-    delete S.log[draft.id]; delete S.mended[draft.id];
+    delete S.log[draft.id]; delete S.mended[draft.id]; delete S.amt[draft.id];
+    groups.forget(draft.id);
     save(); closeSheet(); render(); toast('Deleted');
     return;
   }
 
+  // plan
+  if (hit('[data-act="plan-prev"]')) { planDate = addDays(planDate, -1); render(); return; }
+  if (hit('[data-act="plan-next"]')) {
+    if (planDate < addDays(today(), PLAN_AHEAD)) { planDate = addDays(planDate, 1); render(); }
+    return;
+  }
+  if (hit('[data-act="plan-today"]')) { planDate = today(); render(); return; }
+  const task = hit('[data-task]');
+  if (task) { toggleTask(planDate, task.dataset.task); render(); return; }
+  const taskOpen = hit('[data-taskopen]');
+  if (taskOpen) { openTask(planDate, taskOpen.dataset.taskopen); return; }
+  const planH = hit('[data-planhabit]');
+  if (planH) { planHabit(planH.dataset.planhabit); return; }
+  const durBtn = hit('[data-dur]');
+  if (durBtn && tDraft) {
+    captureTask();
+    const n = Number(durBtn.dataset.dur);
+    tDraft.dur = tDraft.dur === n ? null : n;
+    renderTask(true); return;
+  }
+  const linkBtn = hit('[data-link]');
+  if (linkBtn && tDraft) {
+    captureTask();
+    tDraft.habit = tDraft.habit === linkBtn.dataset.link ? '' : linkBtn.dataset.link;
+    renderTask(true); return;
+  }
+  if (hit('[data-act="task-notime"]') && tDraft) { captureTask(); tDraft.at = null; renderTask(true); return; }
+  if (hit('[data-act="save-task"]')) { saveTask(); return; }
+  if (hit('[data-act="task-cal"]')) {
+    const k = tDraft && tDraft.k, saved = saveTask(true);
+    if (saved) { handCalendar(taskICS(k, saved), calendarName(saved.text), false); render(); }
+    return;
+  }
+  if (hit('[data-act="delete-task"]') && tDraft) {
+    const j = ensureJournal(tDraft.k);
+    j.goals = j.goals.filter(x => x.id !== tDraft.id);
+    tDraft = null;
+    save(); closeSheet(); render(); return;
+  }
+
+  // groups
+  const gStart = hit('[data-act="group-start"]');
+  if (gStart) { openGroupSheet(gStart.dataset.id, 'start'); return; }
+  const gJoin = hit('[data-act="group-join"]');
+  if (gJoin) { openGroupSheet(gJoin.dataset.id, 'join'); return; }
+  const gGo = hit('[data-act="group-go"]');
+  if (gGo) { groupGo(gGo); return; }
+  const gInvite = hit('[data-act="group-invite"]');
+  if (gInvite) { openInvite(gInvite.dataset.id, false); return; }
+  const gBack = hit('[data-act="group-back"]');
+  if (gBack) { openHabitDetail(gBack.dataset.id); return; }
+  const gCopy = hit('[data-act="group-copy"]');
+  if (gCopy) {
+    const g = groups.of(gCopy.dataset.id);
+    if (g) copyText(cloud.pretty(g.code)).then(ok => toast(ok ? 'Code copied' : 'Could not copy \u2014 read it out instead'));
+    return;
+  }
+  const gShare = hit('[data-act="group-share"]');
+  if (gShare) {
+    const g = groups.of(gShare.dataset.id), h = S.habits.find(x => x.id === gShare.dataset.id);
+    if (!g || !h) return;
+    const text = `Keep "${h.name}" with me on Daybook. Open your habit, find "together", choose "Join with a code", and enter ${cloud.pretty(g.code)}`;
+    if (navigator.share) navigator.share({ text }).catch(() => {});
+    else copyText(text).then(ok => toast(ok ? 'Invitation copied' : 'Could not copy \u2014 read the code out instead'));
+    return;
+  }
+  const gRefresh = hit('[data-act="group-refresh"]');
+  if (gRefresh) {
+    const hid = gRefresh.dataset.id, st = $('#group-status');
+    if (st) st.textContent = 'looking\u2026';
+    groups.sync(hid).then(() => repaintGroup(hid));
+    return;
+  }
+  const gUnhide = hit('[data-act="group-unhide"]');
+  if (gUnhide) {
+    const g = groups.of(gUnhide.dataset.id);
+    if (g) { g.hidden = []; save(); repaintGroup(gUnhide.dataset.id); }
+    return;
+  }
+  const gLeave = hit('[data-act="group-leave"]');
+  if (gLeave) {
+    const hid = gLeave.dataset.id, g = groups.of(hid), v = groups.view(hid) || {};
+    if (!g) return;
+    const gone = v.state === 'removed' || v.state === 'closed';
+    const mine = v.owner === g.mid;
+    if (!gone && !confirm(mine ? 'Close this group for everyone in it? Your own marks stay on your phone.'
+      : 'Leave this group? Your own marks stay on your phone.')) return;
+    groups.leave(hid).then(() => { repaintGroup(hid); toast(gone ? 'Cleared' : mine ? 'Group closed' : 'You left the group'); },
+      () => toast('Could not reach the group \u2014 try again when you are online'));
+    return;
+  }
+  const member = hit('[data-member]');
+  if (member) {
+    const hid = member.dataset.id, mid = member.dataset.member, name = member.dataset.name || 'this person';
+    const g = groups.of(hid), v = groups.view(hid) || {};
+    if (!g) return;
+    if (v.owner === g.mid) {
+      if (!confirm(`Remove ${name} from the group? They will not be able to come back with this code.`)) return;
+      groups.remove(hid, mid).then(() => { repaintGroup(hid); toast('Removed'); }, () => toast('Could not reach the group \u2014 try again'));
+    } else {
+      if (!confirm(`Hide ${name} on this phone? They stay in the group, you just stop seeing them.`)) return;
+      groups.hide(hid, mid, true); repaintGroup(hid);
+    }
+    return;
+  }
+
+  // routines and timers
+  if (hit('[data-act="new-routine"]')) { openRoutineEditor(null); return; }
+  const begin = hit('[data-begin]');
+  if (begin) { beginRoutine(begin.dataset.begin); return; }
+  const rt = hit('[data-routine]');
+  if (rt) { openRoutineEditor(rt.dataset.routine); return; }
+  if (hit('[data-act="step-add"]') && rDraft) {
+    captureRoutine();
+    if (rDraft.steps.length >= 20) { toast('Twenty steps is the most a routine holds'); return; }
+    rDraft.steps.push({ id: uid(), text: '', mins: 5 });
+    renderRoutineEditor(true);
+    const boxes = document.querySelectorAll('[data-steptext]');
+    if (boxes.length) boxes[boxes.length - 1].focus({ preventScroll: false });
+    return;
+  }
+  const stepDel = hit('[data-stepdel]');
+  if (stepDel && rDraft) {
+    captureRoutine();
+    if (rDraft.steps.length > 1) rDraft.steps = rDraft.steps.filter(x => x.id !== stepDel.dataset.stepdel);
+    renderRoutineEditor(true); return;
+  }
+  if (hit('[data-act="save-routine"]') && rDraft) { saveRoutine(); return; }
+  if (hit('[data-act="delete-routine"]') && rDraft) {
+    if (!confirm('Delete this routine?')) return;
+    S.routines = S.routines.filter(x => x.id !== rDraft.id);
+    rDraft = null;
+    save(); closeSheet(); render(); toast('Deleted');
+    return;
+  }
+  if (hit('[data-act="run-next"]')) { runNext(); return; }
+  if (hit('[data-act="run-pause"]')) { runPause(); return; }
+  if (hit('[data-act="run-stop"]')) {
+    if (run && !run.finished && !confirm('Stop this routine?')) return;
+    closeSheet(); return;
+  }
+  if (hit('[data-act="stopwatch"]')) { primeSound(); openStopwatch(); if (watch.anchor) keepAwake(true); return; }
+  if (hit('[data-act="sw-toggle"]')) {
+    if (watch.anchor) { watch.spent += Date.now() - watch.anchor; watch.anchor = null; keepAwake(false); }
+    else { watch.anchor = Date.now(); keepAwake(true); }
+    openStopwatch(true); return;
+  }
+  if (hit('[data-act="sw-reset"]')) { watch.anchor = null; watch.spent = 0; keepAwake(false); openStopwatch(true); return; }
+
   // journal
   const g = hit('[data-goal]');
   if (g) {
-    const j = ensureJournal(cursorDate);
-    const goal = j.goals.find(x => x.id === g.dataset.goal);
-    if (goal) { goal.done = !goal.done; save(); render(); }
+    toggleTask(cursorDate, g.dataset.goal); render();
     return;
   }
   const gd = hit('[data-goaldel]');
@@ -2395,6 +3616,10 @@ function captureEditor() {
   const n = $('#h-name'); if (n) draft.name = n.value;
   const d = $('#h-note'); if (d) draft.note = d.value;
   const s = $('#h-since'); if (s && s.value) draft.createdAt = s.value;
+  const g = $('#h-goal'); if (g) draft.goal = Number(g.value) > 0 ? Math.round(Number(g.value) * 100) / 100 : 0;
+  const u = $('#h-unit'); if (u) draft.unit = u.value.trim().slice(0, 14);
+  const c = $('#h-cue'); if (c) draft.cue = c.value.trim().slice(0, 40);
+  const r = $('#h-remind'); if (r) draft.remind = parseHHMM(r.value);
 }
 
 function saveHabit() {
@@ -2409,6 +3634,8 @@ function saveHabit() {
   if (!draft.sched) draft.sched = 'days';
   if (!draft.perWeek) draft.perWeek = 1;
   if (!draft.when) draft.when = 'any';
+  if (draft.kind === 'quit') { draft.goal = 0; draft.unit = ''; draft.cue = ''; draft.remind = null; }
+  if (!(draft.goal > 0)) draft.goal = 0;
   if (draft.id) {
     const i = S.habits.findIndex(x => x.id === draft.id);
     if (i > -1) S.habits[i] = Object.assign(S.habits[i], draft);
@@ -2438,6 +3665,13 @@ document.addEventListener('blur', e => {
   }
 }, true);
 document.addEventListener('keydown', e => {
+  if (e.target.id === 'new-task' && e.key === 'Enter') {
+    e.preventDefault();
+    if (!addTaskFrom(e.target)) return;
+    const inp = $('#new-task'); if (inp) inp.focus();
+  }
+  if (e.target.id === 'amt-input' && e.key === 'Enter') { e.preventDefault(); saveAmount(); }
+  if (e.target.id === 't-text' && e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
   if (e.target.id === 'new-goal' && e.key === 'Enter') {
     e.preventDefault();
     if (!addGoalFrom(e.target)) return;
@@ -2447,7 +3681,8 @@ document.addEventListener('keydown', e => {
     e.preventDefault(); e.target.blur();
   }
   if (e.target.id === 'join-code' && e.key === 'Enter') { e.preventDefault(); joinGo(); }
-  if (e.key === 'Escape' && sheetEl) closeSheet();
+  if (e.target.id === 'g-code' && e.key === 'Enter') { e.preventDefault(); groupGo($('[data-act="group-go"]')); }
+  if (e.key === 'Escape' && sheetEl && !(run && !run.finished)) closeSheet();
 });
 /* adding a goal must not depend on the keyboard sending Enter */
 function addGoalFrom(input) {
@@ -2460,6 +3695,7 @@ function addGoalFrom(input) {
 }
 document.addEventListener('change', e => {
   if (e.target.id === 'new-goal') { addGoalFrom(e.target); return; }
+  if (e.target.id === 'new-task') { addTaskFrom(e.target); return; }
   if (e.target.id === 'import-file' && e.target.files && e.target.files[0]) {
     importData(e.target.files[0]);
     e.target.value = '';
@@ -2486,18 +3722,20 @@ function rollDay() {
   const t = today();
   if (t === dayShown) return false;
   if (cursorDate === dayShown) cursorDate = t;   // follow midnight only if they were on today
+  if (planDate === dayShown) planDate = t;
   dayShown = t;
   return true;
 }
 function boot() {
   load();
   applyTheme();
-  cursorDate = dayShown = today();
+  cursorDate = planDate = dayShown = today();
   render();
   if (hasData(S)) askToPersist();
   // heal the two on-device copies first, then compare with the online one
   reconcile().catch(() => {}).then(() => cloud.start()).catch(() => {}).then(() => {
     if (cloud.on() && view === 'settings') render();
+    groups.refresh();
   });
   window.addEventListener('online', () => cloud.returning());
 
@@ -2521,6 +3759,7 @@ function boot() {
       render();
     }
     cloud.returning();
+    groups.refresh();
   });
 
   if ('serviceWorker' in navigator) {
@@ -2529,6 +3768,7 @@ function boot() {
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       // a new version took over: load it now rather than on the next launch
       if (!hadController || reloaded) return;
+      if ((run && !run.finished) || watch.anchor) return;   // not under a running timer; the next launch has it
       reloaded = true; flush(); location.reload();
     });
     window.addEventListener('load', () => {
@@ -2551,6 +3791,10 @@ window.Daybook = {
   currentStreak, bestStreak, dayStats, rangeRate, daysClean, bestClean,
   mendsLeft, today, addDays, render,
   go(v) { view = v; render(); },
+  parseTaskLine, buildICS, habitICS, amountOf, planLayout, groups,
+  get lastICS() { return lastICS; },
+  get planDate() { return planDate; }, set planDate(k) { planDate = k; },
+  get run() { return run; }, watch,
   reset() { eraseEverything(); return vault.idle(); }
 };
 

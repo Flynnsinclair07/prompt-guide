@@ -12,12 +12,28 @@ search footprint).
 - **Unlimited habits**, scheduled either on chosen weekdays or as a flexible
   weekly target (1–6 times a week, any days)
 - **One tap to keep a day** — the circle on each card
+- **Amount goals** — a habit can ask for a number (20 pages, 30 minutes, 5 km).
+  The card counts up and down, the day is kept when the number is reached, and
+  tapping the figure lets you type an exact amount
 - **Current and best streaks**, counting only the days a habit was actually due.
   Weekly habits count in weeks: a week is kept once its target is met, and the
   current, unfinished week never breaks a run
 - **Habits to quit**, with a days-clean counter, a reset, and a best-clean-run record
 - **Year heatmap** (dot grid), rolling consistency chart, month grid, per-habit rates
 - **Daily journal** and a short list of daily goals
+- **Plan** — the day drawn to scale. Type a task in one line (`gym 6pm 45m`)
+  and it is placed where it falls and drawn as long as it lasts; overlapping
+  tasks sit side by side. A task can be linked to a habit, and then one mark
+  keeps both. Tasks are the same list the journal calls goals
+- **Routines** — named sets of steps, each with its own timer, run one after
+  the other; plus a stopwatch. Timers are worked out from the clock, so locking
+  the phone or switching apps never loses time
+- **Reminders with a cue** — a habit can carry a cue ("after dinner") and a
+  time. *Add the alert to Calendar* hands the phone's Calendar a repeating
+  event with an alert, as a standard `.ics` file. Tasks can be sent the same way
+- **Together** — a habit can be kept with other people. One person starts a
+  group and passes on its code; each member marks their own days and sees the
+  others' week and streak. See *Groups* below
 - **Mends** — three streak repairs to start; each full week kept without one
   earns one back, never more than three in hand. A mended day still shows as missed.
 - **The week in review** — on the first day of each week (Monday by default) the
@@ -96,6 +112,28 @@ On iOS the Home Screen app and Safari keep **separate** storage. To move a book
 from one to the other: *Copy backup to clipboard* in one, *Restore from pasted
 text* in the other.
 
+### Groups
+
+A group is a 12-character code passed on by hand. From it the app derives an
+id, a group key and an encryption key (PBKDF2, a different salt from recovery
+codes). Each member stores one small note — display name, the habit's name and
+the days it was marked over the last five weeks — encrypted with AES-256-GCM on
+the phone. The server (`vault/netlify/functions/group.mts`) holds only
+ciphertext: it cannot read a name, a habit or a mark.
+
+- Only `?new=1` can start a group; joining needs one that exists
+- Each member's note can only be replaced by the phone that wrote it
+- The person who started it can remove a member (who cannot return on the same
+  seat), and closes the group for everyone by leaving
+- Anyone can hide another member on their own phone
+- Up to twelve people; membership travels in the book, so a restore keeps it
+
+### What a web app cannot do
+
+Siri and Shortcuts, Home Screen widgets, an Apple Watch app and reading the
+phone's Calendar are not open to web pages on iOS. A web page also cannot ring
+by itself once it is closed, which is why reminders go through Calendar.
+
 ## Files
 
 | | |
@@ -106,7 +144,7 @@ text* in the other.
 | `sw.js` | service worker — cache-first shell, network-first navigation |
 | `manifest.webmanifest` | PWA manifest |
 | `icons/` | generated app icons (tally marks on paper) |
-| `vault/` | the online store for recovery codes (Netlify Function + Blobs) |
+| `vault/` | the online store for recovery codes and groups (Netlify Functions + Blobs) |
 
 No build step and no dependencies. Serve the folder over HTTPS and it works.
 
