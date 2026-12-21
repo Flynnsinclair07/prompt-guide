@@ -191,6 +191,8 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 
 /* ---------- 8. habit card ---------- */
 .cards { display: flex; flex-direction: column; gap: 11px; }
+.group-head { margin: 18px 0 9px 3px; }
+.cards:first-of-type + .group-head, .group-head:first-of-type { margin-top: 2px; }
 
 .card {
   position: relative;
@@ -492,6 +494,21 @@ input, textarea { -webkit-user-select: text; user-select: text; }
   transition: background-color .18s, color .18s, border-color .18s;
 }
 .daypick button.on { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+.stepper {
+  display: flex; align-items: center; justify-content: space-between;
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--r-chip); padding: 7px 9px;
+}
+.stepper button {
+  width: 36px; height: 36px; border-radius: 999px;
+  background: var(--ink-07); color: var(--ink-78);
+  display: grid; place-items: center;
+}
+.stepper button:active { transform: scale(.92); }
+.stepper-read { text-align: center; display: flex; align-items: baseline; gap: 6px; }
+.stepper-read .n { font-family: var(--serif); font-size: 25px; font-weight: 600; letter-spacing: -.02em; }
+.stepper-read .u { font-family: var(--serif); font-style: italic; font-size: 13.5px; color: var(--ink-55); }
+
 .quickdays { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
 .quickdays button {
   font-size: 11.5px; padding: 5px 10px; border-radius: 999px;
