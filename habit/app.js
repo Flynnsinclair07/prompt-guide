@@ -53,7 +53,9 @@ function orderedDows(weekStart) {
      2. IndexedDB     — a mirror of the same state, in a separate store
      3. snapshots     — the last state of each of the past 14 days,
                         plus a copy taken before any restore
-   Only "Erase everything" clears all three. */
+     4. recovery code — optional: an encrypted copy kept online, which only
+                        the code can open, for when the phone itself is gone
+   Only "Erase everything" clears them all. */
 const STORE = 'daybook.v1';
 const RESCUE = 'daybook.rescue';
 const DEFAULTS = () => ({
@@ -117,9 +119,9 @@ function migrate(d) {
 /* Synchronous on purpose: the mark is on disk before the tap has finished,
    so closing the app a moment later cannot lose it. */
 let saveTimer = null;
-function save() {
+function save(opts) {
   clearTimeout(saveTimer); saveTimer = null;
-  S.savedAt = Date.now();
+  S.savedAt = opts && opts.stamp ? opts.stamp : Date.now();
   const json = JSON.stringify(S);
   try {
     localStorage.setItem(STORE, json);
@@ -129,6 +131,7 @@ function save() {
   }
   vault.mirror(json);
   if (hasData(S)) askToPersist();
+  if (!(opts && opts.quiet)) cloud.changed();
 }
 /* typing only: coalesce keystrokes, but never hold them longer than this */
 function saveSoon() { if (!saveTimer) saveTimer = setTimeout(save, 250); }
@@ -243,9 +246,328 @@ const vault = (() => {
       t.objectStore('kv').clear(); t.objectStore('snaps').clear();
     }));
   };
+  /* small named values kept beside the mirror (the recovery key) */
+  api.put = (name, value) => enqueue(() => tx('kv', 'readwrite', t => { t.objectStore('kv').put(value, name); }));
+  api.take = name => enqueue(() => tx('kv', 'readonly', t => t.objectStore('kv').get(name)));
+  api.drop = name => enqueue(() => tx('kv', 'readwrite', t => { t.objectStore('kv').delete(name); }));
   api.idle = () => q;
   return api;
 })();
+
+/* ---------- 3c. the recovery code: a locked copy off the phone ---------- */
+/* A code such as K7QM-2HXD-9RFT is made on this device and never leaves it.
+   From it come three things: where the copy lives, the key that lets us
+   write there, and the key that locks the book. The book is locked before it
+   is sent, so the online store holds nothing anyone else can read — and with
+   the code, any phone can fetch the copy and open it again. */
+const VAULT_URL = 'https://daybook-vault.netlify.app/book/';
+const KEYRING = 'daybook.key';
+const CODE_LETTERS = '23456789ABCDEFGHJKMNPQRSTVWXYZ';   // nothing that reads two ways: no 0/O, 1/I/L, U
+const CODE_LEN = 12;
+
+const cloud = (() => {
+  const api = {};
+  const can = !!(window.crypto && crypto.subtle && crypto.getRandomValues && window.fetch && window.TextEncoder);
+  let K = null;                 // { code, id, auth, key, pushed, seen, at }
+  let aes = null;               // the imported encryption key for K
+  let timer = null, running = null, again = false;
+  let state = 'off';            // off | saved | saving | waiting | error
+  let fails = 0, loaded = false, started = false, lastCheck = 0;
+
+  /* --- bytes --- */
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const b64 = bytes => { let t = ''; for (let i = 0; i < bytes.length; i++) t += String.fromCharCode(bytes[i]); return btoa(t); };
+  const unb64 = text => { const t = atob(text); const out = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) out[i] = t.charCodeAt(i); return out; };
+  const b64url = bytes => b64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const hex = bytes => Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+  async function pipe(bytes, stream) {
+    const w = stream.writable.getWriter();
+    w.write(bytes); w.close();
+    return new Uint8Array(await new Response(stream.readable).arrayBuffer());
+  }
+
+  /* --- the code --- */
+  function newCode() {
+    // rejection sampling so every letter is equally likely
+    const out = [], limit = 256 - (256 % CODE_LETTERS.length);
+    while (out.length < CODE_LEN) {
+      const buf = crypto.getRandomValues(new Uint8Array(32));
+      for (let i = 0; i < buf.length && out.length < CODE_LEN; i++) {
+        if (buf[i] < limit) out.push(CODE_LETTERS[buf[i] % CODE_LETTERS.length]);
+      }
+    }
+    return out.join('');
+  }
+  api.clean = text => String(text || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+  api.valid = text => {
+    const c = api.clean(text);
+    return c.length === CODE_LEN && Array.from(c).every(ch => CODE_LETTERS.includes(ch));
+  };
+  api.pretty = code => String(code || '').replace(/(.{4})(?=.)/g, '$1-');
+
+  /* slow on purpose: guessing codes has to cost real time per guess */
+  async function derive(code) {
+    const base = await crypto.subtle.importKey('raw', enc.encode(code), 'PBKDF2', false, ['deriveBits']);
+    const bits = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('daybook.vault.v1'), iterations: 200000 }, base, 640));
+    return { code, id: hex(bits.subarray(0, 16)), auth: b64url(bits.subarray(16, 48)), key: b64(bits.subarray(48, 80)) };
+  }
+  async function lockKey() {
+    if (!aes) aes = await crypto.subtle.importKey('raw', unb64(K.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    return aes;
+  }
+
+  /* --- locking and unlocking a book: [1][flags][12-byte iv][ciphertext] --- */
+  async function pack(json, key) {
+    let body = enc.encode(json), flags = 0;
+    if (window.CompressionStream && window.DecompressionStream) {
+      try { body = await pipe(body, new CompressionStream('gzip')); flags = 1; } catch (e) { body = enc.encode(json); flags = 0; }
+    }
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, body));
+    const out = new Uint8Array(14 + sealed.length);
+    out[0] = 1; out[1] = flags; out.set(iv, 2); out.set(sealed, 14);
+    return out;
+  }
+  async function unpack(bytes, key) {
+    if (bytes.length < 30 || bytes[0] !== 1) throw new Error('unknown format');
+    let body = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.subarray(2, 14) }, key, bytes.subarray(14)));
+    if (bytes[1] & 1) {
+      if (!window.DecompressionStream) throw new Error('this browser is too old to open the copy');
+      body = await pipe(body, new DecompressionStream('gzip'));
+    }
+    const data = JSON.parse(dec.decode(body));
+    if (!data || typeof data !== 'object' || !Array.isArray(data.habits)) throw new Error('not a Daybook book');
+    return data;
+  }
+
+  /* --- talking to the store --- */
+  function call(keys, method, opts) {
+    opts = opts || {};
+    const headers = Object.assign({ 'x-daybook-key': keys.auth }, opts.headers || {});
+    const ctl = window.AbortController ? new AbortController() : null;
+    const to = ctl ? setTimeout(() => ctl.abort(), opts.timeout || 20000) : null;
+    return fetch(VAULT_URL + keys.id + (opts.query || ''), {
+      method, headers, body: opts.body, cache: 'no-store', keepalive: !!opts.keepalive,
+      signal: ctl ? ctl.signal : undefined
+    }).finally(() => clearTimeout(to));
+  }
+  async function fetchBook(keys, key) {
+    const r = await call(keys, 'GET');
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error('store said ' + r.status);
+    const t = Number(r.headers.get('x-daybook-saved')) || 0;
+    const data = await unpack(new Uint8Array(await r.arrayBuffer()), key);
+    return { data, t: t || data.savedAt || 0 };
+  }
+
+  /* --- remembering the key on this device (both stores, like the book) --- */
+  function remember() {
+    const json = JSON.stringify(K);
+    try { localStorage.setItem(KEYRING, json); } catch (e) {}
+    vault.put('key', json);
+  }
+  function forget() {
+    K = null; aes = null; state = 'off'; fails = 0;
+    clearTimeout(timer); timer = null;
+    try { localStorage.removeItem(KEYRING); } catch (e) {}
+    vault.drop('key');
+  }
+  async function recall() {
+    if (loaded) return;
+    loaded = true;
+    let raw = null;
+    try { raw = localStorage.getItem(KEYRING); } catch (e) {}
+    if (!raw) { try { raw = await vault.take('key'); } catch (e) {} }
+    if (!raw) return;
+    try {
+      const k = JSON.parse(raw);
+      if (k && k.code && k.id && k.auth && k.key) { K = k; state = 'saved'; try { localStorage.setItem(KEYRING, raw); } catch (e) {} }
+    } catch (e) {}
+  }
+
+  function setState(next) {
+    if (state === next) return;
+    state = next;
+    paintStatus();
+  }
+  const dirty = () => !!K && (S.savedAt || 0) !== (K.pushed || 0);
+
+  /* --- one round: look at what the store has, then send, take, or leave --- */
+  async function round(leaving) {
+    if (!K) return 'off';
+    if (navigator.onLine === false) { setState('waiting'); return 'wait'; }
+    if (saveTimer) save();                                   // typing still waiting to be written counts as ours
+    setState('saving');
+    const key = await lockKey();
+
+    const m = await call(K, 'GET', { query: '?meta=1', keepalive: leaving });
+    if (m.status !== 404 && !m.ok) throw new Error('store said ' + m.status);
+    const remoteT = m.status === 404 ? null : Number((await m.json()).t) || 0;
+    lastCheck = Date.now();
+    // a blank page that has never been written to has nothing to say: the stored copy wins
+    const blank = !S.savedAt && !hasData(S);
+
+    if (remoteT !== null && (blank || remoteT !== (K.seen || 0))) {
+      // the copy changed somewhere else (another phone, or Safari beside the Home Screen app)
+      const book = await fetchBook(K, key);
+      if (book) {
+        const oursChanged = !blank && (S.savedAt || 0) !== (K.pushed || 0);
+        if (!oursChanged || book.t > (S.savedAt || 0)) { takeIn(book.data, book.t); return 'took'; }
+        // ours is the later one: carry on and send it
+      }
+    } else if (remoteT !== null && !dirty()) {
+      K.at = Date.now(); setState('saved'); return 'same';   // already the same
+    }
+    if (blank) { setState('saved'); return 'same'; }         // nothing of ours to send yet
+
+    const stamp = S.savedAt;
+    const body = await pack(JSON.stringify(S), key);
+    const r = await call(K, 'PUT', { body, keepalive: leaving && body.length < 60000,
+      headers: { 'content-type': 'application/octet-stream', 'x-daybook-saved': String(stamp) } });
+    if (!r.ok) throw new Error('store said ' + r.status);
+    K.pushed = K.seen = stamp; K.at = Date.now(); K.n = body.length;
+    remember();
+    setState(dirty() ? 'saving' : 'saved');
+    return 'sent';
+  }
+  function takeIn(data, t) {
+    if (hasData(S)) vault.keep(JSON.stringify(S), 'before syncing');
+    S = migrate(data);
+    save({ stamp: t || data.savedAt || Date.now(), quiet: true });
+    K.pushed = K.seen = S.savedAt; K.at = Date.now();
+    remember();
+    setState('saved');
+    applyTheme(); rollDay(); render();
+    if (started) toast('Brought up to date');
+  }
+
+  /* one round at a time; a change during a round earns exactly one more */
+  function sync(leaving) {
+    if (!K || !can) return Promise.resolve();
+    if (running) { again = true; return running; }
+    clearTimeout(timer); timer = null;
+    again = false;
+    running = round(leaving).then(result => {
+      fails = 0;
+      return result;
+    }, e => {
+      fails++;
+      console.warn('recovery copy', e && e.message);
+      setState(navigator.onLine === false ? 'waiting' : 'error');
+      return 'failed';
+    }).then(result => {
+      running = null;
+      if (!K) return;
+      if (result === 'failed' || result === 'wait') {
+        // try again by itself: soon at first, then less often. Never in a tight loop.
+        const wait = result === 'wait' ? 60000 : [5000, 15000, 60000, 300000][Math.min(fails - 1, 3)];
+        clearTimeout(timer); timer = setTimeout(() => sync(), wait);
+        again = false;
+        return;
+      }
+      // something changed while that round was in the air: one more, after a breath
+      if (again || dirty()) { again = false; clearTimeout(timer); timer = setTimeout(() => sync(), 400); }
+    });
+    return running;
+  }
+
+  /* --- what the rest of the app uses --- */
+  api.can = can;
+  api.on = () => !!K;
+  api.code = () => (K ? K.code : null);
+  api.changed = () => {
+    if (!K || !started) return;
+    if (state !== 'error' && state !== 'waiting') setState('saving');
+    clearTimeout(timer);
+    timer = setTimeout(() => sync(), 1200);
+  };
+  api.sync = () => sync();
+  /* leaving the app: send what is waiting now rather than after the pause */
+  api.leaving = () => { if (K && started && dirty() && !running) { clearTimeout(timer); timer = null; sync(true); } };
+  api.returning = () => {
+    if (!K || !started) return;
+    if (dirty() || state === 'error' || state === 'waiting' || Date.now() - lastCheck > 60000) sync();
+  };
+  api.start = async () => {
+    await recall();
+    started = true;
+    if (!K) return;
+    paintStatus();
+    return sync();
+  };
+  /* make a code, claim its place, send the first copy */
+  api.enable = async () => {
+    if (!can) throw new Error('unsupported');
+    await recall();
+    if (K) return K.code;
+    K = await derive(newCode());
+    K.pushed = 0; K.seen = 0; K.at = 0; aes = null;
+    remember();
+    started = true;
+    await sync();
+    return K.code;
+  };
+  /* look a code up without changing anything here */
+  api.find = async text => {
+    if (!can) throw new Error('unsupported');
+    const keys = await derive(api.clean(text));
+    const key = await crypto.subtle.importKey('raw', unb64(keys.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    const book = await fetchBook(keys, key);
+    return book ? { keys, book } : null;
+  };
+  /* take that book as this device's own, and keep saving to the same code */
+  api.adopt = found => {
+    K = found.keys; aes = null; loaded = true; started = true;
+    K.pushed = 0; K.seen = 0;
+    takeIn(found.book.data, found.book.t);
+  };
+  /* stop, and remove the online copy */
+  api.disable = async () => {
+    if (!K) return true;
+    try {
+      const r = await call(K, 'DELETE');
+      if (!r.ok && r.status !== 404) return false;
+    } catch (e) { return false; }
+    forget(); paintStatus();
+    return true;
+  };
+  /* erase: let go of the code at once, then remove the copy it pointed at */
+  api.destroy = () => {
+    if (!K) return Promise.resolve(true);
+    const keys = K;
+    forget();
+    return call(keys, 'DELETE', { keepalive: true }).then(r => r.ok || r.status === 404, () => false);
+  };
+  api.status = () => {
+    if (!K) return { state: 'off', text: 'not saved online' };
+    const when = K.at ? ago(K.at) : null;
+    if (state === 'saving') return { state, text: 'saving online…' };
+    if (state === 'waiting') return { state, text: 'no signal · will save online when there is one' };
+    if (state === 'error') return { state, text: 'could not reach the online copy · trying again' };
+    return { state: 'saved', text: when ? `saved online · ${when}` : 'saved online' };
+  };
+  /* days the online copy has been behind, for the reminder on the habits page */
+  api.behindDays = () => (K && dirty() && K.at ? Math.floor((Date.now() - K.at) / DAY_MS) : 0);
+  api.idle = () => (running || Promise.resolve()).then(() => (running ? api.idle() : undefined));
+  api.settled = () => !running && !dirty();
+  api.debug = () => ({ K: K && Object.assign({}, K), state, fails, started });
+  return api;
+})();
+
+function ago(ms) {
+  const mins = Math.floor((Date.now() - ms) / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins} min ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} hour${hrs === 1 ? '' : 's'} ago`;
+  const days = Math.floor(hrs / 24);
+  return days === 1 ? 'yesterday' : `${days} days ago`;
+}
+function paintStatus() {
+  const el = document.getElementById('cloud-status');
+  if (el) el.textContent = cloud.status().text;
+}
 
 /* After boot: compare the two stores and heal whichever one is behind. */
 let recoveredFrom = null;
@@ -279,7 +601,8 @@ async function reconcile() {
 function adoptRecovered(data, from) {
   S = migrate(data);
   recoveredFrom = from;
-  save(); applyTheme(); render();
+  save(data.savedAt ? { stamp: data.savedAt } : undefined);   // same book, same date: not a new change
+  applyTheme(); render();
   toast('Your habits were recovered');
 }
 
@@ -519,6 +842,105 @@ function applyMend(h, k) {
 function removeMend(h, k) {
   if (S.mended[h.id]) delete S.mended[h.id][k];
   save();
+}
+
+/* ---------- 6b. the week in review ---------- */
+/* Looks back over the last finished week: the overall score, each day, and
+   the habits that slipped most — the ones worth attention in the new week. */
+function weekReview() {
+  const t = today(), ws = S.settings.weekStart;
+  const here = weekOf(t, ws);
+  const last = weekOf(addDays(here[0], -1), ws);
+  const habits = activeHabits().filter(h => h.createdAt <= last[6]);
+  if (!habits.length) return null;
+  const all = rangeRate(last[0], last[6]);
+  if (!all.due) return null;
+
+  const rows = [];
+  for (const h of habits) {
+    if (h.kind === 'quit') {
+      const slips = h.resets.filter(r => r >= last[0] && r <= last[6]).length;
+      rows.push({ h, pct: slips ? 0 : 1, text: slips ? `${slips} reset${slips > 1 ? 's' : ''}` : 'clean all week' });
+    } else if (isWeekly(h)) {
+      const n = Math.min(weekMarks(h, last[6]), h.perWeek);
+      rows.push({ h, pct: n / h.perWeek, text: `${n} of ${h.perWeek}` });
+    } else {
+      const r = habitRate(h, h.createdAt > last[0] ? h.createdAt : last[0], last[6]);
+      if (r.due) rows.push({ h, pct: r.pct, text: `${r.kept} of ${r.due}` });
+    }
+  }
+  const before = weekOf(addDays(last[0], -1), ws);
+  const br = rangeRate(before[0], before[6]);
+  const pct = Math.round(all.pct * 100);
+  const bpct = br.due ? Math.round(br.pct * 100) : null;
+  return {
+    week: here[0], from: last[0], to: last[6], pct,
+    delta: bpct === null ? null : pct - bpct,
+    days: last.map(k => { const d = dayStats(k); return d.due ? d.pct : null; }),
+    workOn: rows.filter(r => r.pct < 1).sort((a, b) => a.pct - b.pct).slice(0, 3),
+    slipped: rows.filter(r => r.pct < 1).length,
+    total: rows.length
+  };
+}
+function spanLabel(from, to) {
+  const a = fromKey(from), b = fromKey(to);
+  return a.getMonth() === b.getMonth()
+    ? `${a.getDate()} – ${b.getDate()} ${MONTHS[b.getMonth()]}`
+    : `${a.getDate()} ${MONTHS[a.getMonth()].slice(0, 3)} – ${b.getDate()} ${MONTHS[b.getMonth()].slice(0, 3)}`;
+}
+function reviewHTML(r, withClose) {
+  const ws = S.settings.weekStart;
+  const delta = r.delta === null ? 'your first full week'
+    : r.delta === 0 ? 'same as the week before'
+    : r.delta > 0 ? `up ${r.delta} from the week before`
+    : `down ${-r.delta} from the week before`;
+  const bars = r.days.map((p, i) => `<div class="daybar">
+      <i style="height:${p === null ? 0 : Math.max(8, Math.round(p * 100))}%" class="${p === null ? 'rest' : p === 1 ? 'full' : ''}"></i>
+      <span>${DOW_INITIAL[orderedDows(ws)[i]]}</span></div>`).join('');
+  const list = r.workOn.length
+    ? r.workOn.map(w => `<button class="rrow" data-habit="${w.h.id}">
+        <div class="icon-chip">${esc(w.h.icon || '◦')}</div>
+        <div class="rrow-t">${esc(w.h.name)}</div>
+        <div class="rrow-v">${esc(w.text)}</div>
+      </button>`).join('') + (r.slipped > r.workOn.length
+        ? `<div class="note" style="margin-top:8px">and ${r.slipped - r.workOn.length} more that slipped a little</div>` : '')
+    : `<div class="note">Nothing slipped. Same again.</div>`;
+  return `<section class="panel review">
+    <div class="panel-head"><div class="eyebrow">last week</div><div class="note">${esc(spanLabel(r.from, r.to))}</div></div>
+    <div class="weekrow">
+      <div>
+        <div class="bigstat"><div class="n">${r.pct}%</div><div class="u">average</div></div>
+        <div class="note" style="margin-top:7px">→ ${esc(delta)}</div>
+      </div>
+      <div class="daybars" aria-hidden="true">${bars}</div>
+    </div>
+    <div class="eyebrow review-sub">to work on this week</div>
+    ${list}
+    ${withClose ? `<button class="btn ghost" data-act="review-done" style="margin-top:14px">Got it</button>` : ''}
+  </section>`;
+}
+/* Shown on the first day of the week you open the app (Monday, by default),
+   and for that day only. Which week was shown is this device's own business,
+   so it is kept outside the book and never counts as a change to it. */
+const REVIEW = 'daybook.review';
+function reviewState() {
+  try { return JSON.parse(localStorage.getItem(REVIEW)) || null; } catch (e) { return null; }
+}
+function reviewDue() {
+  const t = today();
+  const week = weekOf(t, S.settings.weekStart)[0];
+  let st = reviewState();
+  if (!st || st.week !== week) {
+    if (!weekReview()) return false;
+    st = { week, day: t, closed: false };
+    try { localStorage.setItem(REVIEW, JSON.stringify(st)); } catch (e) {}
+  }
+  return !st.closed && st.day === t;
+}
+function closeReview() {
+  const st = reviewState() || { week: weekOf(today(), S.settings.weekStart)[0], day: today() };
+  st.closed = true;
+  try { localStorage.setItem(REVIEW, JSON.stringify(st)); } catch (e) {}
 }
 
 /* ---------- 7. ink drawings ---------- */
@@ -779,6 +1201,11 @@ function viewHabits() {
 
   html += '<hr class="rule">';
 
+  if (k === t && list.length && reviewDue()) {
+    const rv = weekReview();
+    if (rv) html += reviewHTML(rv, true);
+  }
+
   if (!list.length) {
     if (activeHabits().length) {
       html += `<div class="empty">
@@ -800,6 +1227,8 @@ function viewHabits() {
         <p class="note">Make the first mark.</p>
         <div style="height:22px"></div>
         <button class="btn" data-act="new-habit" style="max-width:220px;margin:0 auto">Add a habit</button>
+        ${cloud.can && !cloud.on() ? `<div style="height:20px"></div>
+        <button class="note linkish" data-act="join" style="padding-left:0">have a recovery code? get your habits back</button>` : ''}
       </div>`;
     }
     return html;
@@ -827,7 +1256,17 @@ function viewHabits() {
     }
     html += '</div>';
   }
-  if (k === t && backupDue()) {
+  if (k === t && cloud.can && !cloud.on() && !S.settings.codeAsked) {
+    html += `<section class="notice">
+      <div class="notice-t">Keep these safe</div>
+      <div class="note">Turn on a recovery code and a locked copy is saved online after every change.
+        Lose the phone, and the code brings everything back.</div>
+      <button class="btn" data-act="code-on">Turn on a recovery code</button>
+      <button class="note linkish" data-act="code-later">not now</button>
+    </section>`;
+  } else if (k === t && cloud.on() && cloud.behindDays() >= 2) {
+    html += `<button class="nudge" data-act="code-sync">online copy is ${cloud.behindDays()} days behind · try now</button>`;
+  } else if (k === t && backupDue()) {
     const age = backupAge();
     html += `<button class="nudge" data-act="backup-now">${age === null ? 'no backup saved yet' : `no backup in ${age} days`} · save one</button>`;
   }
@@ -1035,6 +1474,9 @@ function viewStats() {
     </div>
   </section>`;
 
+  const rv = weekReview();
+  if (rv) html += reviewHTML(rv, false);
+
   // consistency: rolling 7-day rate across the last 30 days
   const series = [];
   for (let i = 29; i >= 0; i--) {
@@ -1170,14 +1612,38 @@ function viewSettings() {
     </section>`;
   }
 
+  if (cloud.can) {
+    html += `<section class="panel">
+      <div class="panel-head"><div class="eyebrow">recovery code</div><div class="note" id="cloud-status">${esc(cloud.status().text)}</div></div>
+      ${cloud.on() ? `
+        <div class="note" style="margin-bottom:12px;line-height:1.55">
+          With this code your habits come back on any phone. Keep it somewhere that is not this phone.
+        </div>
+        <button class="codeplate" data-act="code-copy" aria-label="Copy your recovery code">
+          <span class="code" id="code-text">${esc(cloud.pretty(cloud.code()))}</span>
+          <small>tap to copy</small>
+        </button>
+        <button class="btn ghost" data-act="code-manage" style="margin-top:8px">Recovery code options</button>`
+      : `
+        <div class="note" style="margin-bottom:12px;line-height:1.55">
+          Turn this on and a locked copy of your habits is kept online, saved again after every
+          change. If the phone is lost or the app is removed, the code brings everything back.
+          Only the code can open the copy.
+        </div>
+        <button class="btn" data-act="code-on" style="margin-bottom:8px">Turn on a recovery code</button>
+        <button class="btn ghost" data-act="join">I already have a code</button>`}
+    </section>`;
+  }
+
   html += `<section class="panel">
-    <div class="panel-head"><div class="eyebrow">kept safe</div><div class="note" id="backup-status">${esc(backupStatus())}</div></div>
+    <div class="panel-head"><div class="eyebrow">on this phone</div><div class="note" id="backup-status">${esc(backupStatus())}</div></div>
     <div class="note" style="margin-bottom:12px;line-height:1.55">
       Every mark is written to this phone the instant you make it, in two separate
-      places, with a copy of each of the last fourteen days. Nothing is sent anywhere.
-      A backup file is the one copy that survives losing the phone or removing the app.
+      places, with a copy of each of the last fourteen days.
+      ${cloud.on() ? 'A backup file is a second way to keep a copy yourself.'
+        : 'Nothing is sent anywhere. A backup file or a recovery code is what survives losing the phone or removing the app.'}
     </div>
-    <button class="btn" data-act="export" style="margin-bottom:8px">Save a backup file</button>
+    <button class="btn ${cloud.can ? 'ghost' : ''}" data-act="export" style="margin-bottom:8px">Save a backup file</button>
     <button class="btn ghost" data-act="copy" style="margin-bottom:8px">Copy backup to clipboard</button>
     <button class="btn ghost" data-act="import" style="margin-bottom:8px">Restore from a file</button>
     <button class="btn ghost" data-act="paste" style="margin-bottom:8px">Restore from pasted text</button>
@@ -1207,7 +1673,7 @@ function viewSettings() {
   </section>`;
 
   html += `<p class="note" style="text-align:center;padding:4px 0 10px">
-    daybook · no account, no ads, no paywall<br>made for one phone, yours
+daybook · no account, no ads, no paywall<br>your habits, readable only by you
   </p>`;
   return html;
 }
@@ -1482,7 +1948,7 @@ function backupStatus() {
 }
 /* quiet reminder: a copy off this phone is the one thing storage can't give you */
 function backupDue() {
-  if (!S.habits.length) return false;
+  if (!S.habits.length || cloud.on()) return false;
   const age = backupAge();
   if (age === null) return daysBetween(S.created || today(), today()) >= 7;
   return age >= 30;
@@ -1515,20 +1981,105 @@ async function exportData() {
   downloadFile(text, name);
   markBackedUp(); toast('Backup saved');
 }
-async function copyData() {
-  flush();
-  const text = JSON.stringify(S);
-  let ok = false;
-  try { await navigator.clipboard.writeText(text); ok = true; }
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; }
   catch (e) {
     const ta = document.createElement('textarea');
     ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
     document.body.appendChild(ta); ta.select();
+    let ok = false;
     try { ok = document.execCommand('copy'); } catch (e2) {}
     ta.remove();
+    return ok;
   }
-  if (ok) { markBackedUp(); toast('Backup copied — paste it somewhere safe'); }
+}
+async function copyData() {
+  flush();
+  if (await copyText(JSON.stringify(S))) { markBackedUp(); toast('Backup copied — paste it somewhere safe'); }
   else toast('Could not copy');
+}
+
+/* ---------- 14b. recovery code screens ---------- */
+let codeBusy = false;
+async function turnOnCode(btn) {
+  if (codeBusy) return;
+  codeBusy = true;
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.textContent = 'Making your code…'; btn.disabled = true; }
+  try {
+    if (!S.settings.codeAsked) { S.settings.codeAsked = true; save(); }
+    await cloud.enable();
+    render();
+    openCodeSheet(true);
+  } catch (e) {
+    if (btn) { btn.textContent = label; btn.disabled = false; }
+    toast('This browser cannot make a recovery code');
+  }
+  codeBusy = false;
+}
+function openCodeSheet(fresh) {
+  if (!cloud.on()) return;
+  const st = cloud.status();
+  openSheet(`<div class="sheet-head">
+    <h2 class="display-sm">your recovery code</h2>
+    <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+  </div>
+  <button class="codeplate big" data-act="code-copy" aria-label="Copy your recovery code">
+    <span class="code">${esc(cloud.pretty(cloud.code()))}</span>
+    <small>tap to copy</small>
+  </button>
+  <div class="note" style="margin:14px 0;line-height:1.55">
+    Screenshot this or write it down, and keep it somewhere that is not this phone.
+    It is the only way back in. Nobody else can read your habits, so nobody can look the code up or reset it for you.
+  </div>
+  ${st.state === 'saved' ? '' : `<div class="note" style="margin-bottom:14px">${esc(st.state === 'saving' ? 'Saving the first copy…' : 'Not saved online yet — it will be as soon as there is a signal.')}</div>`}
+  ${fresh ? `<button class="btn" data-act="close-sheet">I have saved it</button>` : `
+    <button class="btn ghost" data-act="code-sync" style="margin-bottom:8px">Save online now</button>
+    <button class="btn ghost" data-act="join" style="margin-bottom:8px">Use a different code</button>
+    <button class="btn danger" data-act="code-off">Turn off and delete the online copy</button>`}`);
+}
+function openJoin() {
+  openSheet(`<div class="sheet-head">
+    <h2 class="display-sm">get your habits back</h2>
+    <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+  </div>
+  <div class="note" style="margin-bottom:11px">Type your recovery code. Capitals and dashes do not matter.</div>
+  <input class="input code-input" id="join-code" placeholder="XXXX-XXXX-XXXX" maxlength="24"
+    autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
+  <div class="note" id="join-msg" style="min-height:20px;margin:9px 0 11px"></div>
+  <button class="btn" data-act="join-go">Get my habits back</button>`);
+  const inp = $('#join-code'); if (inp) inp.focus();
+}
+async function joinGo() {
+  if (codeBusy) return;
+  const inp = $('#join-code'), msg = $('#join-msg'), btn = $('[data-act="join-go"]');
+  const say = t => { if (msg) msg.textContent = t; };
+  const text = inp ? inp.value : '';
+  if (!cloud.valid(text)) {
+    say(cloud.clean(text).length < CODE_LEN ? 'The code is twelve letters and numbers.' : 'That does not look like a recovery code — check each letter.');
+    return;
+  }
+  if (cloud.on() && cloud.clean(text) === cloud.code()) { say('That is the code this phone already uses.'); return; }
+  codeBusy = true;
+  if (btn) { btn.textContent = 'Looking…'; btn.disabled = true; }
+  say('');
+  let found = null, failed = false;
+  try { found = await cloud.find(text); } catch (e) { failed = true; }
+  codeBusy = false;
+  if (btn && btn.isConnected) { btn.textContent = 'Get my habits back'; btn.disabled = false; }
+  if (failed) { say(navigator.onLine === false ? 'No signal — try again when you are online.' : 'Could not open a copy with that code. Check each letter, and your signal.'); return; }
+  if (!found) { say('Nothing is saved under that code. Check each letter.'); return; }
+  const n = found.book.data.habits.length;
+  if (hasData(S) && !confirm(`Replace what is on this phone with the saved copy (${n} habit${n === 1 ? '' : 's'})? What is here now is kept as an earlier copy.`)) return;
+  cloud.adopt(found);
+  closeSheet(); view = 'habits'; cursorDate = today(); render();
+  toast(`Welcome back — ${n} habit${n === 1 ? '' : 's'}`);
+}
+async function turnOffCode() {
+  if (!confirm('Stop saving online and delete the online copy? Your habits stay on this phone.')) return;
+  const ok = await cloud.disable();
+  if (!ok) { toast('Could not reach the online copy — try again with a signal'); return; }
+  closeSheet(); render(); toast('Recovery code turned off');
 }
 
 /* replace what is here with a backup, keeping a copy of what it replaces */
@@ -1614,8 +2165,9 @@ async function restoreSnapshot(key) {
   adopt(data, 'before going back');
 }
 function eraseEverything() {
+  cloud.destroy();                                  // the online copy goes too
   S = DEFAULTS();
-  try { localStorage.removeItem(RESCUE); } catch (e) {}
+  try { localStorage.removeItem(RESCUE); localStorage.removeItem(REVIEW); } catch (e) {}
   vault.wipe();
   save(); applyTheme(); render();
 }
@@ -1786,8 +2338,26 @@ document.addEventListener('click', e => {
   const snap = hit('[data-snap]');
   if (snap) { restoreSnapshot(snap.dataset.snap); return; }
   if (hit('[data-act="backup-now"]')) { exportData(); return; }
+  const codeOn = hit('[data-act="code-on"]');
+  if (codeOn) { turnOnCode(codeOn); return; }
+  if (hit('[data-act="code-later"]')) { S.settings.codeAsked = true; save(); render(); return; }
+  if (hit('[data-act="code-copy"]')) {
+    copyText(cloud.pretty(cloud.code())).then(ok => toast(ok ? 'Code copied — keep it somewhere safe' : 'Could not copy — write it down instead'));
+    return;
+  }
+  if (hit('[data-act="code-manage"]')) { openCodeSheet(false); return; }
+  if (hit('[data-act="code-off"]')) { turnOffCode(); return; }
+  if (hit('[data-act="code-sync"]')) {
+    toast('Saving online…');
+    cloud.sync().then(() => { render(); if (cloud.status().state === 'saved') toast('Saved online'); });
+    return;
+  }
+  if (hit('[data-act="join"]')) { openJoin(); return; }
+  if (hit('[data-act="join-go"]')) { joinGo(); return; }
+  if (hit('[data-act="review-done"]')) { closeReview(); render(); return; }
   if (hit('[data-act="wipe"]')) {
-    if (!confirm('Erase every habit, mark and journal page on this device?')) return;
+    if (!confirm(cloud.on() ? 'Erase every habit, mark and journal page on this device, and the online copy?'
+      : 'Erase every habit, mark and journal page on this device?')) return;
     if (!confirm('Really erase everything? There is no undo.')) return;
     eraseEverything(); toast('A clean page');
     return;
@@ -1856,6 +2426,7 @@ document.addEventListener('keydown', e => {
   if (e.target.closest && e.target.closest('[data-goaltext]') && e.key === 'Enter') {
     e.preventDefault(); e.target.blur();
   }
+  if (e.target.id === 'join-code' && e.key === 'Enter') { e.preventDefault(); joinGo(); }
   if (e.key === 'Escape' && sheetEl) closeSheet();
 });
 /* adding a goal must not depend on the keyboard sending Enter */
@@ -1904,7 +2475,11 @@ function boot() {
   cursorDate = dayShown = today();
   render();
   if (hasData(S)) askToPersist();
-  reconcile();
+  // heal the two on-device copies first, then compare with the online one
+  reconcile().catch(() => {}).then(() => cloud.start()).catch(() => {}).then(() => {
+    if (cloud.on() && view === 'settings') render();
+  });
+  window.addEventListener('online', () => cloud.returning());
 
   // roll the page over at midnight
   setInterval(() => {
@@ -1912,7 +2487,7 @@ function boot() {
   }, 30000);
 
   // leaving the app: nothing may still be waiting to be written
-  const goingAway = () => flush();
+  const goingAway = () => { flush(); cloud.leaving(); };
   window.addEventListener('pagehide', goingAway);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') { goingAway(); return; }
@@ -1925,6 +2500,7 @@ function boot() {
     } else if (rollDay()) {
       render();
     }
+    cloud.returning();
   });
 
   if ('serviceWorker' in navigator) {
@@ -1949,7 +2525,7 @@ function boot() {
 window.Daybook = {
   get state() { return S; },
   set state(v) { S = migrate(v); save(); render(); },
-  vault, habitDay, showingUp, backupDue,
+  vault, cloud, habitDay, showingUp, backupDue, weekReview, reviewDue,
   idle() { flush(); return vault.idle(); },
   get recoveredFrom() { return recoveredFrom; },
   currentStreak, bestStreak, dayStats, rangeRate, daysClean, bestClean,

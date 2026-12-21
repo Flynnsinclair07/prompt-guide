@@ -175,6 +175,48 @@ input, textarea, [contenteditable] { -webkit-user-select: text; user-select: tex
   border: 1px dashed var(--ink-22); border-radius: var(--r-chip);
   font-family: var(--serif); font-style: italic; font-size: 13.5px; color: var(--ink-55);
 }
+/* recovery code */
+.notice {
+  margin-top: 16px; padding: 17px var(--pad) 12px; text-align: center;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--r-card);
+  box-shadow: var(--shadow-card);
+}
+.notice-t { font-family: var(--serif); font-weight: 600; font-size: 17px; margin-bottom: 5px; }
+.notice > .note { line-height: 1.5; margin-bottom: 13px; }
+.notice .linkish { display: inline-block; margin: 8px 0 0; padding: 7px 12px; }
+.codeplate {
+  display: block; width: 100%; padding: 15px 8px 11px; text-align: center;
+  border: 1px dashed var(--ink-38); border-radius: var(--r-chip);
+}
+.code {
+  display: block; white-space: nowrap; color: var(--ink);
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 21px; font-weight: 600; letter-spacing: .07em;
+  -webkit-user-select: text; user-select: text;
+}
+.codeplate.big .code { font-size: 24px; }
+.codeplate small { display: block; margin-top: 5px; font-family: var(--serif); font-style: italic; font-size: 12px; color: var(--ink-55); }
+.code-input {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 20px; letter-spacing: .07em; text-align: center; text-transform: uppercase;
+}
+.code-input::placeholder { font-style: normal; letter-spacing: .07em; }
+
+/* the week in review */
+.review-sub { margin: 17px 0 4px; }
+.daybars { display: grid; grid-template-columns: repeat(7, 12px); gap: 5px; }
+.daybar { display: grid; grid-template-rows: 46px auto; row-gap: 5px; justify-items: center; }
+.daybar i { display: block; width: 100%; align-self: end; border-radius: 3px; background: var(--ink-38); }
+.daybar i.full { background: var(--ink); }
+.daybar i.rest { height: 2px !important; background: var(--ink-12); }
+.daybar span { font-size: 8.5px; color: var(--ink-38); letter-spacing: .04em; }
+.rrow {
+  display: flex; align-items: center; gap: 11px; width: 100%; text-align: left;
+  padding: 9px 0; border-top: 1px solid var(--line);
+}
+.review-sub + .rrow { border-top: 0; }
+.rrow-t { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--serif); font-size: 15.5px; font-weight: 600; }
+.rrow-v { flex: none; font-family: var(--serif); font-style: italic; font-size: 13.5px; color: var(--ink-55); }
 .paste-box { min-height: 150px; resize: none; font-family: ui-monospace, Menlo, monospace; font-size: 16px; line-height: 1.4; }
 .verdict {
   font-family: var(--serif); font-style: italic; font-size: 14px;

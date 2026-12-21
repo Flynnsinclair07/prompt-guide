@@ -1,5 +1,5 @@
 /* Daybook service worker — app shell cache, offline first */
-const VERSION = 'daybook-v3';
+const VERSION = 'daybook-v4';
 const SHELL = [
   './',
   './index.html',
