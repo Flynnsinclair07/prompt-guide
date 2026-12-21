@@ -48,7 +48,14 @@ function orderedDows(weekStart) {
 }
 
 /* ---------- 3. state ---------- */
+/* Three layers, so one failure is never the end of the record:
+     1. localStorage  — written synchronously on every change
+     2. IndexedDB     — a mirror of the same state, in a separate store
+     3. snapshots     — the last state of each of the past 14 days,
+                        plus a copy taken before any restore
+   Only "Erase everything" clears all three. */
 const STORE = 'daybook.v1';
+const RESCUE = 'daybook.rescue';
 const DEFAULTS = () => ({
   v: 1,
   settings: { theme: 'ink', weekStart: 1 },
@@ -59,12 +66,34 @@ const DEFAULTS = () => ({
   created: today()
 });
 let S = DEFAULTS();
+let lastWritten = null;      // the exact JSON last known to be in localStorage
+let loadFailed = false;      // a save existed but could not be read
+let persisted = null;        // has the browser promised not to evict us
+
+const hasData = s => !!s && ((s.habits && s.habits.length > 0) ||
+  Object.keys(s.journal || {}).some(k => {
+    const j = s.journal[k] || {};
+    return (j.note || '').trim() || (j.goals || []).length;
+  }));
+const countMarks = s => Object.keys(s.log || {}).reduce((n, id) => n + Object.keys(s.log[id] || {}).length, 0);
 
 function load() {
+  let raw = null;
+  try { raw = localStorage.getItem(STORE); } catch (e) { loadFailed = true; return false; }
+  if (!raw) { lastWritten = null; return false; }
   try {
-    const raw = localStorage.getItem(STORE);
-    if (raw) S = migrate(JSON.parse(raw));
-  } catch (e) { console.warn('could not read save', e); }
+    const d = JSON.parse(raw);
+    if (!d || typeof d !== 'object' || !Array.isArray(d.habits)) throw new Error('unexpected shape');
+    S = migrate(d);
+    lastWritten = raw; loadFailed = false;
+    return true;
+  } catch (e) {
+    // never throw a damaged save away: park it where it can't be overwritten
+    loadFailed = true;
+    try { localStorage.setItem(RESCUE, raw); } catch (e2) {}
+    console.warn('save could not be read; kept a copy for rescue', e);
+    return false;
+  }
 }
 function migrate(d) {
   const base = DEFAULTS();
@@ -84,14 +113,174 @@ function migrate(d) {
   });
   return out;
 }
+
+/* Synchronous on purpose: the mark is on disk before the tap has finished,
+   so closing the app a moment later cannot lose it. */
 let saveTimer = null;
-function save(immediate) {
-  clearTimeout(saveTimer);
-  const write = () => {
-    try { localStorage.setItem(STORE, JSON.stringify(S)); }
-    catch (e) { toast('Could not save — storage may be full'); }
+function save() {
+  clearTimeout(saveTimer); saveTimer = null;
+  S.savedAt = Date.now();
+  const json = JSON.stringify(S);
+  try {
+    localStorage.setItem(STORE, json);
+    lastWritten = json; loadFailed = false;
+  } catch (e) {
+    toast('Could not save here — keeping a second copy instead');
+  }
+  vault.mirror(json);
+  if (hasData(S)) askToPersist();
+}
+/* typing only: coalesce keystrokes, but never hold them longer than this */
+function saveSoon() { if (!saveTimer) saveTimer = setTimeout(save, 250); }
+function flush() { if (saveTimer) save(); vault.flush(); }
+
+/* ask the browser to exempt this site from storage eviction */
+function askToPersist() {
+  if (persisted !== null || !navigator.storage || !navigator.storage.persist) return;
+  persisted = false;
+  navigator.storage.persisted()
+    .then(p => p || navigator.storage.persist())
+    .then(p => { persisted = !!p; })
+    .catch(() => {});
+}
+
+/* ---------- 3b. the vault: IndexedDB mirror + snapshots ---------- */
+const vault = (() => {
+  const KEEP_DAYS = 14, KEEP_BEFORE = 5;
+  let dbp = null, q = Promise.resolve(), timer = null, pending = null;
+  const api = { ok: true };
+
+  function open() {
+    if (dbp) return dbp;
+    dbp = new Promise((res, rej) => {
+      try {
+        const rq = indexedDB.open('daybook', 1);
+        rq.onupgradeneeded = () => {
+          const db = rq.result;
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+          if (!db.objectStoreNames.contains('snaps')) db.createObjectStore('snaps');
+        };
+        rq.onsuccess = () => res(rq.result);
+        rq.onerror = () => rej(rq.error);
+        rq.onblocked = () => rej(new Error('blocked'));
+      } catch (e) { rej(e); }
+    });
+    dbp.catch(() => { dbp = null; api.ok = false; });
+    return dbp;
+  }
+  /* run fn inside one transaction; resolves with whatever fn's request yields */
+  function tx(stores, mode, fn) {
+    return open().then(db => new Promise((res, rej) => {
+      const t = db.transaction(stores, mode);
+      let rq;
+      try { rq = fn(t); } catch (e) { rej(e); return; }
+      t.oncomplete = () => res(rq && 'result' in rq ? rq.result : undefined);
+      t.onerror = () => rej(t.error);
+      t.onabort = () => rej(t.error || new Error('aborted'));
+    }));
+  }
+  /* everything goes through one queue so a wipe can't race a write */
+  function enqueue(job) {
+    q = q.then(job).catch(e => { api.ok = false; console.warn('vault', e); });
+    return q;
+  }
+  function meta(json, label) {
+    let s = null; try { s = JSON.parse(json); } catch (e) {}
+    return { json, savedAt: Date.now(), label: label || null,
+             habits: s && s.habits ? s.habits.length : 0, marks: s ? countMarks(s) : 0,
+             data: hasData(s) };
+  }
+  function writeNow(json) {
+    const rec = meta(json);
+    return tx(['kv', 'snaps'], 'readwrite', t => {
+      t.objectStore('kv').put(rec, 'state');
+      // an empty page never replaces a day's snapshot — that is the safety net
+      if (rec.data) t.objectStore('snaps').put(rec, today());
+    }).then(prune);
+  }
+  function prune() {
+    return tx('snaps', 'readwrite', t => {
+      const st = t.objectStore('snaps');
+      const rq = st.getAllKeys();
+      rq.onsuccess = () => {
+        const keys = rq.result.map(String);
+        const days = keys.filter(k => /^\d{4}-\d\d-\d\d$/.test(k)).sort();
+        const before = keys.filter(k => k.startsWith('before-')).sort();
+        days.slice(0, Math.max(0, days.length - KEEP_DAYS)).forEach(k => st.delete(k));
+        before.slice(0, Math.max(0, before.length - KEEP_BEFORE)).forEach(k => st.delete(k));
+      };
+    });
+  }
+
+  api.mirror = json => {
+    pending = json;
+    clearTimeout(timer);
+    timer = setTimeout(api.flush, 300);
   };
-  immediate ? write() : (saveTimer = setTimeout(write, 180));
+  api.flush = () => {
+    clearTimeout(timer); timer = null;
+    if (pending === null) return q;
+    const json = pending; pending = null;
+    return enqueue(() => writeNow(json));
+  };
+  api.read = () => enqueue(() => tx('kv', 'readonly', t => t.objectStore('kv').get('state')));
+  /* keep a copy of what is about to be replaced */
+  api.keep = (json, label) => enqueue(() =>
+    tx('snaps', 'readwrite', t => { t.objectStore('snaps').put(meta(json, label), 'before-' + Date.now()); }).then(prune));
+  api.list = () => enqueue(() => tx('snaps', 'readonly', t => {
+    const st = t.objectStore('snaps'), out = [];
+    const rq = st.openCursor();
+    rq.onsuccess = () => {
+      const c = rq.result;
+      if (c) { out.push(Object.assign({ key: String(c.key) }, c.value, { json: undefined })); c.continue(); }
+    };
+    return { result: out };
+  })).then(list => (list || []).sort((a, b) => b.savedAt - a.savedAt));
+  api.get = key => enqueue(() => tx('snaps', 'readonly', t => t.objectStore('snaps').get(key)));
+  api.wipe = () => {
+    pending = null; clearTimeout(timer); timer = null;
+    return enqueue(() => tx(['kv', 'snaps'], 'readwrite', t => {
+      t.objectStore('kv').clear(); t.objectStore('snaps').clear();
+    }));
+  };
+  api.idle = () => q;
+  return api;
+})();
+
+/* After boot: compare the two stores and heal whichever one is behind. */
+let recoveredFrom = null;
+async function reconcile() {
+  let m = null;
+  try { m = await vault.read(); } catch (e) {}
+  const localOk = lastWritten !== null && !loadFailed;
+  let ms = null;
+  if (m && m.json) { try { ms = JSON.parse(m.json); } catch (e) {} }
+  if (ms && !Array.isArray(ms.habits)) ms = null;
+
+  const mirrorNewer = ms && (ms.savedAt || 0) > (localOk ? (S.savedAt || 0) : -1);
+  if (ms && hasData(ms) && (!localOk || mirrorNewer)) {
+    adoptRecovered(ms, 'mirror');
+    return;
+  }
+  if (!localOk && !(ms && hasData(ms))) {
+    // both primary copies are gone: fall back to the newest snapshot
+    const snaps = await vault.list().catch(() => []);
+    const best = (snaps || []).find(s => s.data);
+    if (best) {
+      const rec = await vault.get(best.key).catch(() => null);
+      let ss = null; try { ss = rec && JSON.parse(rec.json); } catch (e) {}
+      if (ss && Array.isArray(ss.habits)) { adoptRecovered(ss, 'snapshot'); return; }
+    }
+    // last resort: a parked damaged save that might still parse in part
+    return;
+  }
+  if (localOk) vault.mirror(lastWritten);      // make sure the mirror exists and is current
+}
+function adoptRecovered(data, from) {
+  S = migrate(data);
+  recoveredFrom = from;
+  save(); applyTheme(); render();
+  toast('Your habits were recovered');
 }
 
 /* ---------- 4. habit model ---------- */
@@ -225,13 +414,33 @@ function totalDone(h) {
 }
 
 /* ---------- 5. day + range maths ---------- */
-function dayStats(k) {
+/* What one habit asks of one day, as [due, kept].
+   viewed = the live reading for the day on screen (is it still owed right now);
+   otherwise the settled account stats use, where a weekly habit is judged by
+   its week: each needed mark counts on the day it was made, and only an
+   unmet week's shortfall is charged, once, on that week's last day. */
+function habitDay(h, k, viewed) {
+  if (h.createdAt > k) return [0, 0];
+  if (!isWeekly(h)) {
+    if (!isScheduled(h, k)) return [0, 0];
+    return [1, counts(h, k) ? 1 : 0];
+  }
+  const marked = isDone(h, k) || isMended(h, k);
+  const owed = weekMarks(h, k, addDays(k, -1)) < h.perWeek;
+  if (marked) return owed ? [1, 1] : [0, 0];        // an extra mark is a bonus, not a debt
+  if (!owed) return [0, 0];
+  if (viewed || k === today()) return [1, 0];
+  const wk = weekOf(k, S.settings.weekStart);
+  if (k === wk[6] && wk[6] < today() && h.createdAt <= wk[0]) {
+    return [Math.max(0, h.perWeek - weekMarks(h, k)), 0];
+  }
+  return [0, 0];
+}
+function dayStats(k, viewed) {
   let due = 0, kept = 0;
   for (const h of activeHabits()) {
-    if (h.createdAt > k) continue;
-    if (!isScheduled(h, k)) continue;
-    due++;
-    if (counts(h, k)) kept++;
+    const r = habitDay(h, k, viewed);
+    due += r[0]; kept += r[1];
   }
   return { due, kept, pct: due ? kept / due : 0 };
 }
@@ -264,33 +473,42 @@ function habitRate(h, from, to) {
 }
 
 /* ---------- 6. mends ---------- */
-/* three to begin with, one more for each clean full week, never more than three */
-function mendsEarned() {
-  if (!activeHabits().length) return 0;
-  const t = today();
-  const ws = S.settings.weekStart;
-  let earned = 0;
-  let cursor = weekOf(S.created || t, ws)[0];
-  let guard = 0;
-  while (guard++ < 400) {
-    const week = weekOf(cursor, ws);
-    if (week[6] >= t) break;                       // only complete past weeks
-    const r = (() => {
-      let due = 0, kept = 0;
-      for (const k of week) { const d = dayStats(k); due += d.due; kept += d.kept; }
-      return { due, kept };
-    })();
-    if (r.due > 0 && r.kept === r.due) earned++;
-    cursor = addDays(week[0], 7);
-  }
-  return earned;
-}
+/* Three to begin with. Each full week kept without help earns one back, and
+   the pocket never holds more than three. Worked through week by week, in
+   order, so a run of good weeks long ago cannot be saved up and spent later. */
 function mendsUsed() {
   let n = 0;
   for (const id in S.mended) n += Object.keys(S.mended[id]).length;
   return n;
 }
-function mendsLeft() { return clamp(3 + mendsEarned() - mendsUsed(), 0, 3); }
+function mendsLeft() {
+  const t = today();
+  const ws = S.settings.weekStart;
+  const spent = {};                                 // week (by its first day) → mends used in it
+  let loose = 0;
+  for (const id in S.mended) for (const k in S.mended[id]) {
+    const w = weekOf(k, ws)[0];
+    spent[w] = (spent[w] || 0) + 1; loose++;
+  }
+  let bank = 3;
+  if (activeHabits().length) {
+    let cursor = weekOf(S.created || t, ws)[0];
+    let guard = 0;
+    while (guard++ < 1200) {
+      const week = weekOf(cursor, ws);
+      if (week[6] >= t) break;                      // only weeks that are over
+      const used = spent[week[0]] || 0;
+      if (used) { bank -= used; loose -= used; }
+      else {
+        let due = 0, kept = 0;
+        for (const k of week) { const d = dayStats(k); due += d.due; kept += d.kept; }
+        if (due > 0 && kept === due) bank = Math.min(3, bank + 1);
+      }
+      cursor = addDays(week[0], 7);
+    }
+  }
+  return clamp(bank - loose, 0, 3);                 // loose = this week's, or any outside the walk
+}
 
 function applyMend(h, k) {
   if (mendsLeft() <= 0) return toast('No mends left — keep a full week to earn one');
@@ -407,7 +625,12 @@ function yearGrid(habit) {
       } else {
         let pct;
         if (habit) {
-          pct = isScheduled(habit, k) ? (counts(habit, k) ? 1 : 0) : -1;
+          if (isWeekly(habit)) {
+            const r = habitDay(habit, k);
+            pct = (isDone(habit, k) || isMended(habit, k)) ? 1 : (r[0] > 0 ? 0 : -1);
+          } else {
+            pct = isScheduled(habit, k) ? (counts(habit, k) ? 1 : 0) : -1;
+          }
         } else {
           const d = dayStats(k); pct = d.due ? d.pct : -1;
         }
@@ -445,9 +668,10 @@ function monthGrid(year, month, habit, onTapMissed) {
     let cls = 'cap';
     if (k > t) cls += ' blank';
     else if (habit) {
-      if (!isScheduled(habit, k) || k < habit.createdAt) cls += ' blank';
+      if (k < habit.createdAt) cls += ' blank';
       else if (isDone(habit, k)) cls += ' full';
       else if (isMended(habit, k)) cls += ' partial';
+      else if (!isScheduled(habit, k) || (isWeekly(habit) && weekMet(habit, k))) cls += ' blank';
     } else {
       const s = dayStats(k);
       if (!s.due) cls += ' blank';
@@ -455,8 +679,9 @@ function monthGrid(year, month, habit, onTapMissed) {
       else if (s.pct > 0) cls += ' partial';
     }
     if (k === t) cls += ' today';
-    const tappable = onTapMissed && habit && k <= t && k >= habit.createdAt &&
-      isScheduled(habit, k) && !isDone(habit, k);
+    // a miss worth mending: a build habit, owed that day, in a week not already made good
+    const tappable = onTapMissed && habit && habit.kind !== 'quit' && k <= t && k >= habit.createdAt &&
+      isScheduled(habit, k) && !isDone(habit, k) && !(isWeekly(habit) && weekMet(habit, k) && !isMended(habit, k));
     html += `<div class="${cls}" ${tappable ? `data-mendday="${k}"` : ''} title="${k}"></div>`;
   }
   return html + '</div>';
@@ -516,7 +741,7 @@ function viewHabits() {
   const k = cursorDate;
   const d = fromKey(k);
   const list = activeHabits().filter(h => h.createdAt <= k);
-  const stats = dayStats(k);
+  const stats = dayStats(k, true);
   const pct = Math.round(stats.pct * 100);
 
   const relative = k === t ? '' : (k === addDays(t, -1) ? 'yesterday' : '');
@@ -539,7 +764,8 @@ function viewHabits() {
   html += `<section class="datehead">
     <div class="datehead-top">
       <div class="eyebrow">${esc(relative || WEEKDAYS[d.getDay()])}</div>
-      <div class="note">${list.length ? `showing up · ${bestOverallStreak()} days` : 'a clean page'}</div>
+      ${k !== t ? `<button class="note linkish" data-act="go-today">back to today</button>`
+        : `<div class="note">${list.length ? `showing up · ${showingUp().text}` : 'a clean page'}</div>`}
     </div>
     <div class="datehead-top">
       <div class="datehead-main">
@@ -554,12 +780,28 @@ function viewHabits() {
   html += '<hr class="rule">';
 
   if (!list.length) {
-    html += `<div class="empty">
-      <div class="display-sm">Start with one habit.</div>
-      <p class="note">Make the first mark.</p>
-      <div style="height:22px"></div>
-      <button class="btn" data-act="new-habit" style="max-width:220px;margin:0 auto">Add a habit</button>
-    </div>`;
+    if (activeHabits().length) {
+      html += `<div class="empty">
+        <div class="display-sm">Nothing on this page.</div>
+        <p class="note">Your habits began after this day.</p>
+        <div style="height:22px"></div>
+        <button class="btn ghost" data-act="go-today" style="max-width:220px;margin:0 auto">Back to today</button>
+      </div>`;
+    } else if (S.habits.length) {
+      html += `<div class="empty">
+        <div class="display-sm">Everything is archived.</div>
+        <p class="note">Bring one back, or start another.</p>
+        <div style="height:22px"></div>
+        <button class="btn ghost" data-act="manage" style="max-width:220px;margin:0 auto">Your habits</button>
+      </div>`;
+    } else {
+      html += `<div class="empty">
+        <div class="display-sm">Start with one habit.</div>
+        <p class="note">Make the first mark.</p>
+        <div style="height:22px"></div>
+        <button class="btn" data-act="new-habit" style="max-width:220px;margin:0 auto">Add a habit</button>
+      </div>`;
+    }
     return html;
   }
 
@@ -585,11 +827,19 @@ function viewHabits() {
     }
     html += '</div>';
   }
+  if (k === t && backupDue()) {
+    const age = backupAge();
+    html += `<button class="nudge" data-act="backup-now">${age === null ? 'no backup saved yet' : `no backup in ${age} days`} · save one</button>`;
+  }
   return html;
 }
 
-function bestOverallStreak() {
-  return activeHabits().reduce((m, h) => Math.max(m, currentStreak(h)), 0);
+function showingUp() {
+  const top = list => list.reduce((m, h) => Math.max(m, currentStreak(h)), 0);
+  const daily = activeHabits().filter(h => !isWeekly(h));
+  const r = daily.length ? { n: top(daily), unit: 'day' } : { n: top(activeHabits()), unit: 'week' };
+  r.text = `${r.n} ${r.unit}${r.n === 1 ? '' : 's'}`;
+  return r;
 }
 
 function habitCard(h, k, focus) {
@@ -666,6 +916,10 @@ function habitCard(h, k, focus) {
 }
 
 /* ---------- 10. view: journal ---------- */
+function wordCount(text) {
+  const n = (text || '').trim() ? text.trim().split(/\s+/).length : 0;
+  return n ? `${n} word${n === 1 ? '' : 's'}` : 'a few lines';
+}
 function viewJournal() {
   const k = cursorDate;
   const d = fromKey(k);
@@ -678,7 +932,8 @@ function viewJournal() {
   html += `<section class="datehead">
     <div class="datehead-top">
       <div class="eyebrow">the day in words</div>
-      <div class="note">${k === t ? 'today' : esc(WEEKDAYS[d.getDay()])}</div>
+      ${k === t ? '<div class="note">today</div>'
+        : `<button class="note linkish" data-act="go-today">${esc(WEEKDAYS[d.getDay()])} · back to today</button>`}
     </div>
     <div class="datehead-main">
       <button class="datenav" data-act="prev-day" aria-label="Previous day">${use('i-left')}</button>
@@ -708,7 +963,7 @@ function viewJournal() {
   html += `<section class="panel">
     <div class="panel-head">
       <div class="eyebrow">journal</div>
-      <div class="note">${j.note ? `${j.note.trim().split(/\s+/).length} words` : 'a few lines'}</div>
+      <div class="note" id="word-count">${esc(wordCount(j.note))}</div>
     </div>
     <textarea class="journal-text" id="journal-note" placeholder="How did it go?">${esc(j.note)}</textarea>
   </section>`;
@@ -821,7 +1076,7 @@ function viewStats() {
       <div class="display-sm">${MONTHS[now.getMonth()]}</div>
       <div style="text-align:right">
         <div class="note">${mr.kept} kept</div>
-        <div class="note">${bestOverallStreak()} day streak</div>
+        <div class="note">${showingUp().n} ${showingUp().unit} streak</div>
       </div>
     </div>
     ${monthGrid(now.getFullYear(), now.getMonth(), null)}
@@ -916,15 +1171,19 @@ function viewSettings() {
   }
 
   html += `<section class="panel">
-    <div class="panel-head"><div class="eyebrow">backup</div></div>
-    <div class="note" style="margin-bottom:12px">
-      Everything lives on this device only — nothing is sent anywhere.
-      Keep a copy somewhere safe.
+    <div class="panel-head"><div class="eyebrow">kept safe</div><div class="note" id="backup-status">${esc(backupStatus())}</div></div>
+    <div class="note" style="margin-bottom:12px;line-height:1.55">
+      Every mark is written to this phone the instant you make it, in two separate
+      places, with a copy of each of the last fourteen days. Nothing is sent anywhere.
+      A backup file is the one copy that survives losing the phone or removing the app.
     </div>
-    <button class="btn ghost" data-act="export" style="margin-bottom:8px">Export a backup file</button>
+    <button class="btn" data-act="export" style="margin-bottom:8px">Save a backup file</button>
     <button class="btn ghost" data-act="copy" style="margin-bottom:8px">Copy backup to clipboard</button>
-    <button class="btn ghost" data-act="import">Restore from a backup</button>
-    <input type="file" id="import-file" accept="application/json,.json" class="hidden">
+    <button class="btn ghost" data-act="import" style="margin-bottom:8px">Restore from a file</button>
+    <button class="btn ghost" data-act="paste" style="margin-bottom:8px">Restore from pasted text</button>
+    <button class="btn ghost" data-act="snapshots">Go back to an earlier copy</button>
+    <input type="file" id="import-file" accept=".json,application/json,text/plain,.txt" class="hidden">
+    <div class="note" id="storage-status" style="margin-top:11px">${persisted ? 'storage · protected from clean-up' : vault.ok ? 'storage · two copies on this device' : 'storage · one copy on this device'}</div>
   </section>`;
 
   html += `<section class="panel">
@@ -982,6 +1241,13 @@ function openSheet(html) {
   document.body.appendChild(sheetEl);
   document.body.style.overflow = 'hidden';
 }
+/* swap a sheet's contents without re-opening it */
+function updateSheet(html) {
+  if (!sheetEl) return openSheet(html);
+  const top = sheetEl.scrollTop;
+  sheetEl.innerHTML = `<div class="grabber"></div>` + html;
+  sheetEl.scrollTop = top;
+}
 function closeSheet() {
   if (sheetEl) sheetEl.remove();
   if (scrimEl) scrimEl.remove();
@@ -1001,7 +1267,7 @@ function openHabitEditor(id) {
   renderEditor();
 }
 
-function renderEditor() {
+function renderEditor(inPlace) {
   const isNew = !draft.id;
   const quit = draft.kind === 'quit';
   let html = `<div class="sheet-head">
@@ -1089,10 +1355,10 @@ function renderEditor() {
       <div style="height:9px"></div>
       <button class="btn danger" data-act="delete-habit">Delete and forget it</button>`;
   }
-  openSheet(html);
+  inPlace ? updateSheet(html) : openSheet(html);
 }
 
-function openHabitDetail(id) {
+function openHabitDetail(id, inPlace) {
   const h = S.habits.find(x => x.id === id);
   if (!h) return;
   const t = today();
@@ -1163,8 +1429,8 @@ function openHabitDetail(id) {
     </section>`;
   }
 
-  openSheet(html);
-  sheetEl.dataset.habit = h.id;
+  inPlace ? updateSheet(html) : openSheet(html);
+  sheetEl.dataset.detail = h.id;
 }
 
 function openManage() {
@@ -1198,47 +1464,160 @@ function openMendsInfo() {
 }
 
 /* ---------- 14. backup ---------- */
-function exportData() {
-  const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
+function markBackedUp() {
+  S.settings.lastBackup = today();
+  save();
+  if (view === 'settings' || view === 'habits') render();
+}
+function backupAge() {
+  const lb = S.settings.lastBackup;
+  return lb ? Math.max(0, daysBetween(lb, today())) : null;
+}
+function backupStatus() {
+  const age = backupAge();
+  if (age === null) return 'no backup saved yet';
+  if (age === 0) return 'last backup · today';
+  if (age === 1) return 'last backup · yesterday';
+  return `last backup · ${age} days ago`;
+}
+/* quiet reminder: a copy off this phone is the one thing storage can't give you */
+function backupDue() {
+  if (!S.habits.length) return false;
+  const age = backupAge();
+  if (age === null) return daysBetween(S.created || today(), today()) >= 7;
+  return age >= 30;
+}
+function downloadFile(text, name) {
+  const blob = new Blob([text], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = url;
-  a.download = `daybook-backup-${today()}.json`;
+  a.href = url; a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
-  toast('Backup saved');
+}
+async function exportData() {
+  flush();
+  const text = JSON.stringify(S, null, 2);
+  const name = `daybook-backup-${today()}.json`;
+  // on a phone, hand the file to the share sheet so it can go to Files / iCloud
+  try {
+    if (navigator.canShare && typeof File === 'function') {
+      const file = new File([text], name, { type: 'application/json' });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: 'Daybook backup' });
+        markBackedUp(); toast('Backup saved');
+        return;
+      }
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;        // they closed the sheet
+  }
+  downloadFile(text, name);
+  markBackedUp(); toast('Backup saved');
 }
 async function copyData() {
+  flush();
   const text = JSON.stringify(S);
-  try {
-    await navigator.clipboard.writeText(text);
-    toast('Backup copied to clipboard');
-  } catch (e) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; }
+  catch (e) {
     const ta = document.createElement('textarea');
     ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
     document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); toast('Backup copied'); }
-    catch (e2) { toast('Could not copy'); }
+    try { ok = document.execCommand('copy'); } catch (e2) {}
     ta.remove();
   }
+  if (ok) { markBackedUp(); toast('Backup copied — paste it somewhere safe'); }
+  else toast('Could not copy');
+}
+
+/* replace what is here with a backup, keeping a copy of what it replaces */
+function parseBackup(text) {
+  const data = JSON.parse(String(text).trim());
+  if (!data || typeof data !== 'object' || !Array.isArray(data.habits)) throw new Error('not a Daybook backup');
+  return data;
+}
+function adopt(data, label) {
+  if (hasData(S)) vault.keep(JSON.stringify(S), label || 'before a restore');
+  S = migrate(data);
+  save(); applyTheme(); closeSheet(); render();
+  toast(`Restored — ${S.habits.length} habit${S.habits.length === 1 ? '' : 's'}`);
 }
 function importData(file) {
   const fr = new FileReader();
   fr.onload = () => {
-    try {
-      const data = JSON.parse(String(fr.result));
-      if (!data || typeof data !== 'object' || !Array.isArray(data.habits))
-        throw new Error('not a Daybook backup');
-      if (!confirm('Replace everything on this device with the backup?')) return;
-      S = migrate(data);
-      save(true); applyTheme(); render();
-      toast(`Restored — ${S.habits.length} habits`);
-    } catch (e) {
-      toast('That file is not a Daybook backup');
-    }
+    let data;
+    try { data = parseBackup(fr.result); }
+    catch (e) { toast('That file is not a Daybook backup'); return; }
+    if (hasData(S) && !confirm('Replace everything on this device with the backup?')) return;
+    adopt(data, 'before restoring a file');
   };
   fr.onerror = () => toast('Could not read that file');
   fr.readAsText(file);
+}
+function openPasteRestore() {
+  openSheet(`<div class="sheet-head">
+    <h2 class="display-sm">paste a backup</h2>
+    <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+  </div>
+  <div class="note" style="margin-bottom:11px">Paste the text you got from “Copy backup to clipboard”.</div>
+  <textarea class="input paste-box" id="paste-box" placeholder="{ &quot;v&quot;: 1, … }" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+  <div style="height:11px"></div>
+  <button class="btn" data-act="paste-go">Restore from this</button>`);
+}
+function pasteRestore() {
+  const box = $('#paste-box');
+  const text = box ? box.value : '';
+  if (!text.trim()) { toast('Paste the backup text first'); return; }
+  let data;
+  try { data = parseBackup(text); }
+  catch (e) { toast('That is not a Daybook backup'); return; }
+  if (hasData(S) && !confirm('Replace everything on this device with the backup?')) return;
+  adopt(data, 'before restoring pasted text');
+}
+async function openSnapshots() {
+  openSheet(`<div class="sheet-head">
+    <h2 class="display-sm">earlier copies</h2>
+    <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+  </div><div class="note">Looking…</div>`);
+  flush();
+  let list = [];
+  try { await vault.idle(); list = await vault.list(); } catch (e) {}
+  list = (list || []).filter(s => s.data);
+  if (!sheetEl) return;
+  const fmt = s => {
+    const d = new Date(s.savedAt);
+    let time;                                       // the phone's own clock style: 9:41 pm or 21:41
+    try { time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).toLowerCase(); }
+    catch (e) { time = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
+    return `${d.getDate()} ${MONTHS[d.getMonth()]} · ${time}`;
+  };
+  const rows = list.map(s => `<button class="srow" data-snap="${esc(s.key)}">
+      <div class="srow-t">${esc(s.label || fmt(s))}
+        <small>${s.label ? esc(fmt(s)) + ' · ' : ''}${s.habits} habit${s.habits === 1 ? '' : 's'} · ${s.marks} mark${s.marks === 1 ? '' : 's'}</small></div>
+      ${use('i-right', 'srow-chev')}
+    </button>`).join('');
+  updateSheet(`<div class="sheet-head">
+    <h2 class="display-sm">earlier copies</h2>
+    <button class="round" data-act="close-sheet" aria-label="Close">${use('i-x')}</button>
+  </div>
+  <div class="note" style="margin-bottom:10px">Daybook keeps the last state of each of the past fourteen days on this device, and a copy from before any restore. Tap one to go back to it.</div>
+  ${rows ? `<section class="panel">${rows}</section>` : '<div class="note">Nothing kept yet — copies appear once you have habits.</div>'}`);
+}
+async function restoreSnapshot(key) {
+  let rec = null;
+  try { rec = await vault.get(key); } catch (e) {}
+  let data = null;
+  try { data = rec && parseBackup(rec.json); } catch (e) {}
+  if (!data) { toast('That copy could not be read'); return; }
+  if (!confirm('Go back to this copy? What is here now is kept as an earlier copy too.')) return;
+  adopt(data, 'before going back');
+}
+function eraseEverything() {
+  S = DEFAULTS();
+  try { localStorage.removeItem(RESCUE); } catch (e) {}
+  vault.wipe();
+  save(); applyTheme(); render();
 }
 
 /* ---------- 15. render ---------- */
@@ -1293,15 +1672,15 @@ document.addEventListener('click', e => {
     if (!h) return;
     if (!confirm('Reset the count to zero? The previous run stays on the record.')) return;
     if (!h.resets.includes(today())) h.resets.push(today());
-    save(true); closeSheet(); render();
+    save(); closeSheet(); render();
     toast('Reset — the count starts again tomorrow');
     return;
   }
 
   // mend a missed day
   const mend = hit('[data-mendday]');
-  if (mend && sheetEl && sheetEl.dataset.habit) {
-    const h = S.habits.find(x => x.id === sheetEl.dataset.habit);
+  if (mend && sheetEl && sheetEl.dataset.detail) {
+    const h = S.habits.find(x => x.id === sheetEl.dataset.detail);
     const k = mend.dataset.mendday;
     if (!h) return;
     if (isMended(h, k)) {
@@ -1311,16 +1690,16 @@ document.addEventListener('click', e => {
       if (!confirm(`Use a mend on ${k}? The miss still shows, but the streak holds.`)) return;
       applyMend(h, k);
     }
-    openHabitDetail(h.id); render();
+    render(); openHabitDetail(h.id, true);
     return;
   }
+
+  const edit = hit('[data-edit]');
+  if (edit) { openHabitEditor(edit.dataset.edit); return; }
 
   // open a habit
   const card = hit('[data-habit]');
   if (card) { openHabitDetail(card.dataset.habit); return; }
-
-  const edit = hit('[data-edit]');
-  if (edit) { openHabitEditor(edit.dataset.edit); return; }
 
   // day navigation
   if (hit('[data-act="prev-day"]')) { cursorDate = addDays(cursorDate, -1); render(); return; }
@@ -1328,6 +1707,7 @@ document.addEventListener('click', e => {
     if (cursorDate < today()) { cursorDate = addDays(cursorDate, 1); render(); }
     return;
   }
+  if (hit('[data-act="go-today"]')) { cursorDate = today(); render(); return; }
   const jump = hit('[data-jump]');
   if (jump) { cursorDate = jump.dataset.jump; render(); return; }
 
@@ -1338,41 +1718,41 @@ document.addEventListener('click', e => {
 
   // editor controls
   const kind = hit('[data-kind]');
-  if (kind && draft) { draft.kind = kind.dataset.kind; renderEditor(); return; }
+  if (kind && draft) { captureEditor(); draft.kind = kind.dataset.kind; renderEditor(true); return; }
   const icon = hit('[data-icon]');
-  if (icon && draft) { draft.icon = icon.dataset.icon; captureEditor(); renderEditor(); return; }
+  if (icon && draft) { draft.icon = icon.dataset.icon; captureEditor(); renderEditor(true); return; }
   const day = hit('[data-day]');
   if (day && draft) {
     const d = Number(day.dataset.day);
     draft.days = draft.days.includes(d) ? draft.days.filter(x => x !== d) : draft.days.concat(d).sort();
-    captureEditor(); renderEditor(); return;
+    captureEditor(); renderEditor(true); return;
   }
   const schedBtn = hit('[data-sched]');
-  if (schedBtn && draft) { draft.sched = schedBtn.dataset.sched; captureEditor(); renderEditor(); return; }
+  if (schedBtn && draft) { draft.sched = schedBtn.dataset.sched; captureEditor(); renderEditor(true); return; }
   const per = hit('[data-per]');
   if (per && draft) {
     draft.perWeek = clamp(draft.perWeek + Number(per.dataset.per), 1, 6);
-    captureEditor(); renderEditor(); return;
+    captureEditor(); renderEditor(true); return;
   }
   const whenBtn = hit('[data-when]');
-  if (whenBtn && draft) { draft.when = whenBtn.dataset.when; captureEditor(); renderEditor(); return; }
+  if (whenBtn && draft) { draft.when = whenBtn.dataset.when; captureEditor(); renderEditor(true); return; }
   const preset = hit('[data-preset]');
   if (preset && draft) {
     draft.days = preset.dataset.preset === 'all' ? [0,1,2,3,4,5,6]
       : preset.dataset.preset === 'week' ? [1,2,3,4,5] : [0,6];
-    captureEditor(); renderEditor(); return;
+    captureEditor(); renderEditor(true); return;
   }
   if (hit('[data-act="save-habit"]')) { saveHabit(); return; }
   if (hit('[data-act="archive-habit"]')) {
     const h = S.habits.find(x => x.id === draft.id);
-    if (h) { h.archived = !h.archived; save(true); }
+    if (h) { h.archived = !h.archived; save(); }
     closeSheet(); render(); return;
   }
   if (hit('[data-act="delete-habit"]')) {
     if (!confirm('Delete this habit and every mark on it? This cannot be undone.')) return;
     S.habits = S.habits.filter(x => x.id !== draft.id);
     delete S.log[draft.id]; delete S.mended[draft.id];
-    save(true); closeSheet(); render(); toast('Deleted');
+    save(); closeSheet(); render(); toast('Deleted');
     return;
   }
 
@@ -1393,17 +1773,23 @@ document.addEventListener('click', e => {
 
   // settings
   const ink = hit('[data-ink]');
-  if (ink) { S.settings.theme = ink.dataset.ink; save(true); applyTheme(); render(); return; }
+  if (ink) { S.settings.theme = ink.dataset.ink; save(); applyTheme(); render(); return; }
   const ws = hit('[data-ws]');
-  if (ws) { S.settings.weekStart = Number(ws.dataset.ws); save(true); render(); return; }
+  if (ws) { S.settings.weekStart = Number(ws.dataset.ws); save(); render(); return; }
 
   if (hit('[data-act="export"]')) { exportData(); return; }
   if (hit('[data-act="copy"]'))   { copyData(); return; }
   if (hit('[data-act="import"]')) { $('#import-file').click(); return; }
+  if (hit('[data-act="paste"]')) { openPasteRestore(); return; }
+  if (hit('[data-act="paste-go"]')) { pasteRestore(); return; }
+  if (hit('[data-act="snapshots"]')) { openSnapshots(); return; }
+  const snap = hit('[data-snap]');
+  if (snap) { restoreSnapshot(snap.dataset.snap); return; }
+  if (hit('[data-act="backup-now"]')) { exportData(); return; }
   if (hit('[data-act="wipe"]')) {
     if (!confirm('Erase every habit, mark and journal page on this device?')) return;
     if (!confirm('Really erase everything? There is no undo.')) return;
-    S = DEFAULTS(); save(true); applyTheme(); render(); toast('A clean page');
+    eraseEverything(); toast('A clean page');
     return;
   }
   if (hit('[data-act="share"]')) { shareProgress(); return; }
@@ -1441,7 +1827,7 @@ function saveHabit() {
     if (draft.kind === 'quit') draft.days = [0,1,2,3,4,5,6];
     S.habits.push(draft);
   }
-  save(true); closeSheet(); view = 'habits'; render();
+  save(); closeSheet(); view = 'habits'; render();
   toast('Kept on the page');
 }
 
@@ -1449,7 +1835,8 @@ function saveHabit() {
 document.addEventListener('input', e => {
   if (e.target.id === 'journal-note') {
     ensureJournal(cursorDate).note = e.target.value;
-    save();
+    saveSoon();
+    const wc = $('#word-count'); if (wc) wc.textContent = wordCount(e.target.value);
   }
 });
 document.addEventListener('blur', e => {
@@ -1463,10 +1850,7 @@ document.addEventListener('blur', e => {
 document.addEventListener('keydown', e => {
   if (e.target.id === 'new-goal' && e.key === 'Enter') {
     e.preventDefault();
-    const text = e.target.value.trim();
-    if (!text) return;
-    ensureJournal(cursorDate).goals.push({ id: uid(), text, done: false });
-    save(true); render();
+    if (!addGoalFrom(e.target)) return;
     const inp = $('#new-goal'); if (inp) inp.focus();
   }
   if (e.target.closest && e.target.closest('[data-goaltext]') && e.key === 'Enter') {
@@ -1474,7 +1858,17 @@ document.addEventListener('keydown', e => {
   }
   if (e.key === 'Escape' && sheetEl) closeSheet();
 });
+/* adding a goal must not depend on the keyboard sending Enter */
+function addGoalFrom(input) {
+  const text = (input.value || '').trim();
+  if (!text) return false;
+  ensureJournal(cursorDate).goals.push({ id: uid(), text, done: false });
+  input.value = '';
+  save(); render();
+  return true;
+}
 document.addEventListener('change', e => {
+  if (e.target.id === 'new-goal') { addGoalFrom(e.target); return; }
   if (e.target.id === 'import-file' && e.target.files && e.target.files[0]) {
     importData(e.target.files[0]);
     e.target.value = '';
@@ -1496,27 +1890,57 @@ function shareProgress() {
 }
 
 /* ---------- 17. boot ---------- */
+let dayShown = today();          // the calendar day the app last drew as "today"
+function rollDay() {
+  const t = today();
+  if (t === dayShown) return false;
+  if (cursorDate === dayShown) cursorDate = t;   // follow midnight only if they were on today
+  dayShown = t;
+  return true;
+}
 function boot() {
   load();
   applyTheme();
-  cursorDate = today();
+  cursorDate = dayShown = today();
   render();
+  if (hasData(S)) askToPersist();
+  reconcile();
 
   // roll the page over at midnight
   setInterval(() => {
-    if (cursorDate !== today() && document.visibilityState === 'visible') {
-      const wasOnToday = true;
-      cursorDate = today();
+    if (document.visibilityState === 'visible' && rollDay()) render();
+  }, 30000);
+
+  // leaving the app: nothing may still be waiting to be written
+  const goingAway = () => flush();
+  window.addEventListener('pagehide', goingAway);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') { goingAway(); return; }
+    let raw = null;
+    try { raw = localStorage.getItem(STORE); } catch (e) {}
+    if (raw === null && hasData(S)) {
+      save();                                    // the store was emptied behind our back: put it back
+    } else if (raw !== null && raw !== lastWritten) {
+      load(); applyTheme(); rollDay(); render(); // another tab changed things
+    } else if (rollDay()) {
       render();
     }
-  }, 60000);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') { load(); applyTheme(); render(); }
   });
 
   if ('serviceWorker' in navigator) {
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      // a new version took over: load it now rather than on the next launch
+      if (!hadController || reloaded) return;
+      reloaded = true; flush(); location.reload();
+    });
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('sw.js').catch(() => {});
+      navigator.serviceWorker.register('sw.js').then(reg => {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') reg.update().catch(() => {});
+        });
+      }).catch(() => {});
     });
   }
 }
@@ -1524,11 +1948,14 @@ function boot() {
 /* expose a little surface for tests */
 window.Daybook = {
   get state() { return S; },
-  set state(v) { S = migrate(v); save(true); render(); },
+  set state(v) { S = migrate(v); save(); render(); },
+  vault, habitDay, showingUp, backupDue,
+  idle() { flush(); return vault.idle(); },
+  get recoveredFrom() { return recoveredFrom; },
   currentStreak, bestStreak, dayStats, rangeRate, daysClean, bestClean,
   mendsLeft, today, addDays, render,
   go(v) { view = v; render(); },
-  reset() { S = DEFAULTS(); save(true); render(); }
+  reset() { eraseEverything(); return vault.idle(); }
 };
 
 boot();

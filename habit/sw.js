@@ -1,5 +1,5 @@
 /* Daybook service worker — app shell cache, offline first */
-const VERSION = 'daybook-v2';
+const VERSION = 'daybook-v3';
 const SHELL = [
   './',
   './index.html',
@@ -14,7 +14,7 @@ const SHELL = [
 self.addEventListener('install', e => {
   e.waitUntil(
     caches.open(VERSION)
-      .then(c => c.addAll(SHELL))
+      .then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' }))))
       .then(() => self.skipWaiting())
   );
 });
