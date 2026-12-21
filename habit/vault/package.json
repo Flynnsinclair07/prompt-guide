@@ -1,0 +1,11 @@
+{
+  "name": "daybook-vault",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Encrypted backup store for Daybook. Holds ciphertext only.",
+  "dependencies": {
+    "@netlify/blobs": "^11.1.0",
+    "@netlify/functions": "^7.1.0"
+  }
+}
