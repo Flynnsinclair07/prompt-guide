@@ -78,6 +78,9 @@ function migrate(d) {
     if (!Array.isArray(h.days)) h.days = [0,1,2,3,4,5,6];
     if (!Array.isArray(h.resets)) h.resets = [];
     if (!h.createdAt) h.createdAt = out.created || today();
+    if (!h.sched) h.sched = 'days';                 // 'days' | 'weekly'
+    if (!h.perWeek) h.perWeek = 1;                  // weekly target
+    if (!h.when) h.when = 'any';                    // 'any' | 'morning' | 'evening'
   });
   return out;
 }
@@ -94,17 +97,42 @@ function save(immediate) {
 /* ---------- 4. habit model ---------- */
 const activeHabits = () => S.habits.filter(h => !h.archived);
 
+const isWeekly = h => h.sched === 'weekly' && h.kind === 'build';
+
+/* marks this habit has in the week containing k, counting only days <= limit */
+function weekMarks(h, k, limit) {
+  const log = S.log[h.id] || {}, mend = S.mended[h.id] || {};
+  return weekOf(k, S.settings.weekStart)
+    .filter(d => (limit === undefined || d <= limit) && d >= h.createdAt && (log[d] || mend[d]))
+    .length;
+}
+/* did the week containing k reach its target */
+function weekMet(h, k) { return weekMarks(h, k) >= h.perWeek; }
+
 function isScheduled(h, k) {
   if (h.kind === 'quit') return k >= h.createdAt;
+  if (k < h.createdAt) return false;
+  if (isWeekly(h)) {
+    // still owed at the start of this day
+    return weekMarks(h, k, addDays(k, -1)) < h.perWeek;
+  }
   return h.days.includes(dow(k));
 }
 function isDone(h, k) {
   if (h.kind === 'quit') return isClean(h, k);
   return !!(S.log[h.id] && S.log[h.id][k]);
 }
+/* what the card's circle shows: the day's own mark, or the week already met */
+function showsKept(h, k) {
+  if (isDone(h, k)) return true;
+  return isWeekly(h) && weekMarks(h, k, k) >= h.perWeek;
+}
 function isMended(h, k) { return !!(S.mended[h.id] && S.mended[h.id][k]); }
 /* counts toward a streak: actually done, or patched with a mend */
-function counts(h, k) { return isDone(h, k) || isMended(h, k); }
+function counts(h, k) {
+  if (isWeekly(h)) return weekMarks(h, k, k) >= h.perWeek;
+  return isDone(h, k) || isMended(h, k);
+}
 
 /* a quit habit is "clean" on day k if k is on/after the start and isn't a slip */
 function isClean(h, k) {
@@ -146,6 +174,15 @@ function toggle(h, k) {
 function currentStreak(h) {
   const t = today();
   if (h.kind === 'quit') return daysClean(h);
+  if (isWeekly(h)) {
+    let wk = weekOf(t, S.settings.weekStart)[0], n = 0, guard = 0;
+    if (!weekMet(h, wk)) wk = addDays(wk, -7);     // this week is still open
+    while (wk >= weekOf(h.createdAt, S.settings.weekStart)[0] && guard++ < 600) {
+      if (weekMet(h, wk)) n++; else break;
+      wk = addDays(wk, -7);
+    }
+    return n;
+  }
   let k = t, n = 0;
   if (isScheduled(h, t) && !counts(h, t)) k = addDays(t, -1); // not yet done today
   let guard = 0;
@@ -160,6 +197,17 @@ function currentStreak(h) {
 }
 function bestStreak(h) {
   if (h.kind === 'quit') return bestClean(h);
+  if (isWeekly(h)) {
+    let wk = weekOf(h.createdAt, S.settings.weekStart)[0];
+    const last = weekOf(today(), S.settings.weekStart)[0];
+    let run = 0, best = 0, guard = 0;
+    while (wk <= last && guard++ < 600) {
+      if (weekMet(h, wk)) { run++; best = Math.max(best, run); }
+      else if (wk !== last) run = 0;               // an open week doesn't break it
+      wk = addDays(wk, 7);
+    }
+    return best;
+  }
   let k = h.createdAt, run = 0, best = 0, guard = 0;
   const t = today();
   while (k <= t && guard++ < 4000) {
@@ -196,6 +244,17 @@ function rangeRate(from, to) {
   return { due, kept, pct: due ? kept / due : 0 };
 }
 function habitRate(h, from, to) {
+  if (isWeekly(h)) {
+    const ws = S.settings.weekStart;
+    let wk = weekOf(from < h.createdAt ? h.createdAt : from, ws)[0];
+    const last = weekOf(to, ws)[0];
+    let due = 0, kept = 0, guard = 0;
+    while (wk <= last && guard++ < 200) {
+      due++; if (weekMet(h, wk)) kept++;
+      wk = addDays(wk, 7);
+    }
+    return { due, kept, pct: due ? kept / due : 0 };
+  }
   let due = 0, kept = 0;
   for (let k = from, g = 0; k <= to && g < 800; k = addDays(k, 1), g++) {
     if (k < h.createdAt || !isScheduled(h, k)) continue;
@@ -248,6 +307,8 @@ function removeMend(h, k) {
 /* hand-cut tally marks: four uprights and a cross for each five */
 function tallyMarks(filled, total, h) {
   h = h || 22;
+  filled = Number.isFinite(filled) ? Math.max(0, filled) : 0;
+  total = Number.isFinite(total) && total > 0 ? total : 1;
   const GROUP = 5, SP = 5.2, GAP = 9;
   const groups = Math.ceil(Math.max(total, 1) / GROUP);
   const w = groups * (4 * SP + GAP);
@@ -466,7 +527,10 @@ function viewHabits() {
   // which card gets the inverted ink treatment: first one still open today
   const focusId = (() => {
     if (k !== t) return null;
-    const open = list.find(h => isScheduled(h, k) && !isDone(h, k) && h.kind !== 'quit');
+    const order = { morning: 0, any: 1, evening: 2 };
+    const sorted = list.slice().sort((a, b) =>
+      (order[a.when] ?? 1) - (order[b.when] ?? 1));
+    const open = sorted.find(h => h.kind !== 'build' ? false : isScheduled(h, k) && !showsKept(h, k));
     return open ? open.id : null;
   })();
 
@@ -504,9 +568,23 @@ function viewHabits() {
     <div class="progress-pct">${pct}%</div>
   </div>`;
 
-  html += '<div class="cards">';
-  for (const h of list) html += habitCard(h, k, h.id === focusId);
-  html += '</div>';
+  const GROUPS = [
+    { id: 'morning', label: 'morning' },
+    { id: 'any',     label: 'anytime' },
+    { id: 'evening', label: 'night' }
+  ];
+  const bucket = h => (h.when === 'morning' || h.when === 'evening') ? h.when : 'any';
+  const used = GROUPS.filter(g => list.some(h => bucket(h) === g.id));
+  const showHeadings = used.length > 1;
+
+  for (const g of used) {
+    if (showHeadings) html += `<div class="group-head eyebrow">${g.label}</div>`;
+    html += '<div class="cards">';
+    for (const h of list.filter(x => bucket(x) === g.id)) {
+      html += habitCard(h, k, h.id === focusId);
+    }
+    html += '</div>';
+  }
   return html;
 }
 
@@ -517,9 +595,10 @@ function bestOverallStreak() {
 function habitCard(h, k, focus) {
   const t = today();
   const scheduled = isScheduled(h, k);
-  const done = isDone(h, k);
+  const done = showsKept(h, k);
   const mended = isMended(h, k);
   const quit = h.kind === 'quit';
+  const weeklyFlag = isWeekly(h);
   const ws = S.settings.weekStart;
   const week = weekOf(k, ws);
 
@@ -529,9 +608,9 @@ function habitCard(h, k, focus) {
     const isToday = wk === t;
     let cls = 'dot';
     if (wk > t || wk < h.createdAt) cls += ' skip';
-    else if (!isScheduled(h, wk)) cls += ' skip';
     else if (isDone(h, wk)) cls += ' on';
     else if (isMended(h, wk)) cls += ' mend';
+    else if (!weeklyFlag && !isScheduled(h, wk)) cls += ' skip';
     dots += `<div class="dow-cell ${isToday ? 'today' : ''}">
       <div class="dow-mark"><div class="${cls}"></div>${use('i-hex', 'hex')}</div>
       <div class="dow-label">${DOW_INITIAL[dow(wk)]}</div>
@@ -539,14 +618,24 @@ function habitCard(h, k, focus) {
   }
   dots += '</div>';
 
-  // tally: the last seven days this habit was due
-  const last7 = Array.from({ length: 7 }, (_, i) => addDays(k, i - 6));
-  const due7 = last7.filter(wk => wk >= h.createdAt && isScheduled(h, wk));
-  const keptThisWeek = due7.filter(wk => wk <= t && counts(h, wk)).length;
-  const dueThisWeek = Math.max(due7.length, 1);
+  // tally: this week's marks for a weekly habit, otherwise the last seven due days
+  let keptThisWeek, dueThisWeek;
+  if (weeklyFlag) {
+    keptThisWeek = Math.min(weekMarks(h, k, k), h.perWeek);
+    dueThisWeek = h.perWeek;
+  } else {
+    const last7 = Array.from({ length: 7 }, (_, i) => addDays(k, i - 6));
+    const due7 = last7.filter(wk => wk >= h.createdAt && isScheduled(h, wk));
+    keptThisWeek = due7.filter(wk => wk <= t && counts(h, wk)).length;
+    dueThisWeek = Math.max(due7.length, 1);
+  }
 
   const streak = quit ? daysClean(h) : currentStreak(h);
-  const sub = quit ? 'quitting' : (h.note || '');
+  const weekly = isWeekly(h);
+  const marks = weekly ? weekMarks(h, k, k) : 0;
+  const sub = quit ? 'quitting'
+    : weekly ? `${Math.min(marks, h.perWeek)} of ${h.perWeek} this week${h.note ? ' \u00b7 ' + h.note : ''}`
+    : (h.note || '');
 
   const cls = ['card'];
   if (focus) cls.push('focus');
@@ -565,10 +654,12 @@ function habitCard(h, k, focus) {
     </div>
     ${dots}
     <div class="card-foot">
-      ${tallyMarks(keptThisWeek, Math.max(dueThisWeek, keptThisWeek))}
+      ${dueThisWeek >= 3
+        ? tallyMarks(keptThisWeek, Math.max(dueThisWeek, keptThisWeek))
+        : '<span></span>'}
       <div class="streak">
         <div class="streak-num">${streak}</div>
-        <div class="streak-unit">${quit ? 'days clean' : 'days'}</div>
+        <div class="streak-unit">${quit ? 'days clean' : weekly ? (streak === 1 ? 'week' : 'weeks') : 'days'}</div>
       </div>
     </div>
   </article>`;
@@ -818,7 +909,7 @@ function viewSettings() {
       ${habits.map(h => `<button class="srow" data-edit="${h.id}">
         <div class="icon-chip">${esc(h.icon || '◦')}</div>
         <div class="srow-t">${esc(h.name)}
-          <small>${h.kind === 'quit' ? 'quitting' : daysLabel(h.days)}${h.archived ? ' · archived' : ''}</small></div>
+          <small>${schedLabel(h)}${h.archived ? ' · archived' : ''}</small></div>
         ${use('i-right', 'srow-chev')}
       </button>`).join('')}
     </section>`;
@@ -862,6 +953,11 @@ function viewSettings() {
   return html;
 }
 
+function schedLabel(h) {
+  if (h.kind === 'quit') return 'quitting';
+  if (isWeekly(h)) return h.perWeek === 1 ? 'once a week' : `${h.perWeek}\u00d7 a week`;
+  return daysLabel(h.days);
+}
 function daysLabel(days) {
   if (!days || days.length === 7) return 'every day';
   if (days.length === 0) return 'no days';
@@ -900,7 +996,8 @@ function openHabitEditor(id) {
   const existing = id ? S.habits.find(h => h.id === id) : null;
   draft = existing
     ? JSON.parse(JSON.stringify(existing))
-    : { id: null, name: '', note: '', icon: '◦', kind: 'build', days: [0,1,2,3,4,5,6], resets: [], createdAt: today(), archived: false };
+    : { id: null, name: '', note: '', icon: '◦', kind: 'build', days: [0,1,2,3,4,5,6],
+        sched: 'days', perWeek: 1, when: 'any', resets: [], createdAt: today(), archived: false };
   renderEditor();
 }
 
@@ -939,16 +1036,42 @@ function renderEditor() {
   </div>`;
 
   if (!quit) {
+    const weekly = draft.sched === 'weekly';
     html += `<div class="field">
-      <label class="eyebrow">which days</label>
-      <div class="daypick">
-        ${orderedDows(S.settings.weekStart).map(d =>
-          `<button data-day="${d}" class="${draft.days.includes(d) ? 'on' : ''}">${DOW_INITIAL[d]}</button>`).join('')}
-      </div>
-      <div class="quickdays">
-        <button data-preset="all">every day</button>
-        <button data-preset="week">weekdays</button>
-        <button data-preset="end">weekends</button>
+      <label class="eyebrow">how often</label>
+      <div class="seg" style="margin-bottom:11px">
+        <button data-sched="days" class="${!weekly ? 'on' : ''}">certain days</button>
+        <button data-sched="weekly" class="${weekly ? 'on' : ''}">times a week</button>
+      </div>`;
+    if (weekly) {
+      html += `<div class="stepper">
+          <button data-per="-1" aria-label="Fewer">${use('i-minus')}</button>
+          <div class="stepper-read">
+            <span class="n">${draft.perWeek}</span>
+            <span class="u">${draft.perWeek === 1 ? 'time a week' : 'times a week'}</span>
+          </div>
+          <button data-per="1" aria-label="More">${use('i-plus')}</button>
+        </div>
+        <div class="note" style="margin-top:9px">Any days you like — it asks until the week's marks are in, then rests.</div>`;
+    } else {
+      html += `<div class="daypick">
+          ${orderedDows(S.settings.weekStart).map(d =>
+            `<button data-day="${d}" class="${draft.days.includes(d) ? 'on' : ''}">${DOW_INITIAL[d]}</button>`).join('')}
+        </div>
+        <div class="quickdays">
+          <button data-preset="all">every day</button>
+          <button data-preset="week">weekdays</button>
+          <button data-preset="end">weekends</button>
+        </div>`;
+    }
+    html += `</div>`;
+
+    html += `<div class="field">
+      <label class="eyebrow">when in the day</label>
+      <div class="seg">
+        <button data-when="morning" class="${draft.when === 'morning' ? 'on' : ''}">morning</button>
+        <button data-when="any" class="${draft.when === 'any' || !draft.when ? 'on' : ''}">anytime</button>
+        <button data-when="evening" class="${draft.when === 'evening' ? 'on' : ''}">night</button>
       </div>
     </div>`;
   } else {
@@ -1054,7 +1177,7 @@ function openManage() {
     ? `<section class="panel">${habits.map(h => `<button class="srow" data-edit="${h.id}">
         <div class="icon-chip">${esc(h.icon || '\u25e6')}</div>
         <div class="srow-t">${esc(h.name)}
-          <small>${h.kind === 'quit' ? 'quitting' : daysLabel(h.days)}${h.archived ? ' \u00b7 archived' : ''}</small></div>
+          <small>${schedLabel(h)}${h.archived ? ' \u00b7 archived' : ''}</small></div>
         ${use('i-right', 'srow-chev')}
       </button>`).join('')}</section>`
     : '<div class="note" style="padding:6px 0 18px">Nothing on the page yet.</div>';
@@ -1224,6 +1347,15 @@ document.addEventListener('click', e => {
     draft.days = draft.days.includes(d) ? draft.days.filter(x => x !== d) : draft.days.concat(d).sort();
     captureEditor(); renderEditor(); return;
   }
+  const schedBtn = hit('[data-sched]');
+  if (schedBtn && draft) { draft.sched = schedBtn.dataset.sched; captureEditor(); renderEditor(); return; }
+  const per = hit('[data-per]');
+  if (per && draft) {
+    draft.perWeek = clamp(draft.perWeek + Number(per.dataset.per), 1, 6);
+    captureEditor(); renderEditor(); return;
+  }
+  const whenBtn = hit('[data-when]');
+  if (whenBtn && draft) { draft.when = whenBtn.dataset.when; captureEditor(); renderEditor(); return; }
   const preset = hit('[data-preset]');
   if (preset && draft) {
     draft.days = preset.dataset.preset === 'all' ? [0,1,2,3,4,5,6]
@@ -1293,8 +1425,14 @@ function saveHabit() {
   captureEditor();
   const name = (draft.name || '').trim();
   if (!name) { toast('Give it a name'); const n = $('#h-name'); if (n) n.focus(); return; }
-  if (draft.kind === 'build' && !draft.days.length) { toast('Pick at least one day'); return; }
+  if (draft.kind === 'build' && draft.sched !== 'weekly' && !draft.days.length) {
+    toast('Pick at least one day'); return;
+  }
+  if (draft.sched === 'weekly') draft.days = [0,1,2,3,4,5,6];
   draft.name = name;
+  if (!draft.sched) draft.sched = 'days';
+  if (!draft.perWeek) draft.perWeek = 1;
+  if (!draft.when) draft.when = 'any';
   if (draft.id) {
     const i = S.habits.findIndex(x => x.id === draft.id);
     if (i > -1) S.habits[i] = Object.assign(S.habits[i], draft);

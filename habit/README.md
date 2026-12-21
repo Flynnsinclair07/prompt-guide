@@ -9,14 +9,18 @@ search footprint).
 
 ## What it does
 
-- **Unlimited habits**, each scheduled on any set of weekdays
+- **Unlimited habits**, scheduled either on chosen weekdays or as a flexible
+  weekly target (1–6 times a week, any days)
 - **One tap to keep a day** — the circle on each card
-- **Current and best streaks**, counting only the days a habit was actually due
+- **Current and best streaks**, counting only the days a habit was actually due.
+  Weekly habits count in weeks: a week is kept once its target is met, and the
+  current, unfinished week never breaks a run
 - **Habits to quit**, with a days-clean counter, a reset, and a best-clean-run record
 - **Year heatmap** (dot grid), rolling consistency chart, month grid, per-habit rates
 - **Daily journal** and a short list of daily goals
 - **Mends** — three streak repairs to start, one more for each full week kept,
   never more than three at a time. A mended day still shows as missed.
+- **Morning / anytime / night** grouping on the Today page
 - **Four inks**: ink, oxblood, indigo, night
 
 ## Design
