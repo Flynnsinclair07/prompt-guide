@@ -260,6 +260,7 @@ const vault = (() => {
    write there, and the key that locks the book. The book is locked before it
    is sent, so the online store holds nothing anyone else can read — and with
    the code, any phone can fetch the copy and open it again. */
+const APP_VERSION = 5;                               // keep in step with VERSION in sw.js
 const VAULT_URL = 'https://daybook-vault.netlify.app/book/';
 const KEYRING = 'daybook.key';
 const CODE_LETTERS = '23456789ABCDEFGHJKMNPQRSTVWXYZ';   // nothing that reads two ways: no 0/O, 1/I/L, U
@@ -1673,7 +1674,7 @@ function viewSettings() {
   </section>`;
 
   html += `<p class="note" style="text-align:center;padding:4px 0 10px">
-daybook · no account, no ads, no paywall<br>your habits, readable only by you
+daybook · no account, no ads, no paywall<br>your habits, readable only by you<br><span id="app-version">version ${APP_VERSION}</span>
   </p>`;
   return html;
 }
@@ -1710,9 +1711,17 @@ function openSheet(html) {
 /* swap a sheet's contents without re-opening it */
 function updateSheet(html) {
   if (!sheetEl) return openSheet(html);
-  const top = sheetEl.scrollTop;
-  sheetEl.innerHTML = `<div class="grabber"></div>` + html;
-  sheetEl.scrollTop = top;
+  const el = sheetEl, top = el.scrollTop;
+  // hold the sheet's height while its contents are swapped, so the scroll
+  // position has nowhere to fall to, then put it back exactly where it was
+  el.style.minHeight = el.offsetHeight + 'px';
+  el.innerHTML = `<div class="grabber"></div>` + html;
+  el.scrollTop = top;
+  requestAnimationFrame(() => {
+    if (sheetEl !== el) return;
+    el.style.minHeight = '';
+    if (Math.abs(el.scrollTop - top) > 1) el.scrollTop = top;
+  });
 }
 function closeSheet() {
   if (sheetEl) sheetEl.remove();
@@ -2173,16 +2182,22 @@ function eraseEverything() {
 }
 
 /* ---------- 15. render ---------- */
+let shownView = null;
 function render() {
   const app = $('#app');
-  const scrollTop = app.scrollTop;
+  // the page itself is what scrolls: redrawing the same screen must leave it
+  // exactly where it was, and a different screen starts from its top
+  const sameView = shownView === view;
+  const y = window.scrollY;
   app.innerHTML =
       view === 'habits'   ? viewHabits()
     : view === 'journal'  ? viewJournal()
     : view === 'stats'    ? viewStats()
     :                       viewSettings();
   renderTabs();
-  app.scrollTop = scrollTop;
+  shownView = view;
+  if (!sameView) window.scrollTo(0, 0);
+  else if (Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y);
 }
 
 /* ---------- 16. events ---------- */
@@ -2191,7 +2206,12 @@ document.addEventListener('click', e => {
 
   // tabs
   const tab = hit('[data-tab]');
-  if (tab) { view = tab.dataset.tab; if (view === 'habits' || view === 'journal') {} render(); return; }
+  if (tab) {
+    const again = view === tab.dataset.tab;
+    view = tab.dataset.tab; render();
+    if (again) window.scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
 
   // check off a habit
   const chk = hit('[data-check]');
@@ -2525,7 +2545,7 @@ function boot() {
 window.Daybook = {
   get state() { return S; },
   set state(v) { S = migrate(v); save(); render(); },
-  vault, cloud, habitDay, showingUp, backupDue, weekReview, reviewDue,
+  version: APP_VERSION, vault, cloud, habitDay, showingUp, backupDue, weekReview, reviewDue,
   idle() { flush(); return vault.idle(); },
   get recoveredFrom() { return recoveredFrom; },
   currentStreak, bestStreak, dayStats, rangeRate, daysClean, bestClean,
